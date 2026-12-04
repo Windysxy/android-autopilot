@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import uiautomator2 as u2
 
@@ -16,14 +17,35 @@ from .inspect import get_top_activity
 from .ui_tree import UiElement, find_cached_element, parse_hierarchy_xml, save_tree_cache
 
 
+def _clamp_scale(timeout_scale: float) -> float:
+    return max(0.5, float(timeout_scale))
+
+
 def dump_ui_tree(
     serial: str,
     d: u2.Device,
     interactive_only: bool = False,
     max_elements: int = 200,
     compressed: bool = False,
+    timeout_scale: float = 1.0,
+    retries: int = 1,
 ) -> tuple[list[UiElement], list[dict[str, str]]]:
-    xml_content = d.dump_hierarchy(compressed=compressed)
+    scale = _clamp_scale(timeout_scale)
+    last_exc: Optional[Exception] = None
+    xml_content = ""
+    for attempt in range(retries + 1):
+        try:
+            xml_content = d.dump_hierarchy(compressed=compressed)
+            if xml_content and "<node" in xml_content:
+                break
+        except Exception as exc:
+            last_exc = exc
+        if attempt < retries:
+            time.sleep(0.3 * scale)
+    else:
+        if last_exc is not None and not xml_content:
+            raise last_exc
+
     elements = parse_hierarchy_xml(
         xml_content,
         interactive_only=interactive_only,
@@ -103,6 +125,88 @@ def _adb_tap(serial: str, x: int, y: int, long_press: bool = False) -> None:
     _check_input_result(serial, res)
 
 
+def _read_selector_center(sel: Any) -> Optional[tuple[int, int]]:
+    try:
+        info = sel.info
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    b = info.get("bounds")
+    if not isinstance(b, dict):
+        return None
+    return (b.get("left", 0) + b.get("right", 0)) // 2, (b.get("top", 0) + b.get("bottom", 0)) // 2
+
+
+def _wait_bounds_stable(
+    sel: Any,
+    poll_interval: float = 0.08,
+    max_wait: float = 1.5,
+    tolerance_px: int = 2,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.perf_counter,
+) -> tuple[int, int]:
+    """Wait until a selector's center stabilizes within `tolerance_px`.
+
+    Fast devices exit immediately on the first poll (~80 ms); laggy devices with
+    stuttering animations keep polling up to `max_wait` until bounds settle.
+    """
+    deadline = clock_fn() + max(poll_interval, max_wait)
+    last = _read_selector_center(sel)
+
+    while clock_fn() < deadline:
+        sleep_fn(poll_interval)
+        curr = _read_selector_center(sel)
+        if curr is None:
+            continue
+        if last is not None and abs(curr[0] - last[0]) <= tolerance_px and abs(curr[1] - last[1]) <= tolerance_px:
+            return curr
+        last = curr
+
+    if last is not None:
+        return last
+    return (0, 0)
+
+
+def _wait_input_focused(
+    d: Any,
+    sel: Any = None,
+    timeout: float = 1.5,
+    poll_interval: float = 0.06,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.perf_counter,
+) -> bool:
+    """Poll until the target (or any editable) field reports `focused=True`.
+
+    Returns True as soon as focus is observed (often <60ms on fast devices) and
+    falls back cleanly to False on timeout for custom views that omit focus flags.
+    """
+    deadline = clock_fn() + max(poll_interval, timeout)
+    while True:
+        try:
+            if sel is not None:
+                info = sel.info
+                if isinstance(info, dict) and info.get("focused"):
+                    return True
+            if d(focused=True).exists:
+                return True
+        except Exception:
+            pass
+        if clock_fn() >= deadline:
+            return False
+        sleep_fn(poll_interval)
+
+
+def _hierarchy_digest(d: Any) -> Optional[str]:
+    try:
+        xml = d.dump_hierarchy(compressed=True)
+    except Exception:
+        return None
+    if not xml:
+        return None
+    return hashlib.sha1(xml.encode("utf-8", errors="ignore")).hexdigest()
+
+
 def perform_click(
     serial: str,
     d: Optional[u2.Device],
@@ -114,8 +218,11 @@ def perform_click(
     contains: bool = False,
     long_press: bool = False,
     wait_timeout: float = 3.0,
+    timeout_scale: float = 1.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    scale = _clamp_scale(timeout_scale)
+    effective_wait = wait_timeout * scale
 
     if xy is not None:
         x, y = xy
@@ -150,29 +257,15 @@ def perform_click(
         raise RuntimeError("uiautomator2 connection required for semantic selectors")
 
     sel = _build_selector(d, text=text, resource_id=resource_id, desc=desc, contains=contains)
-    if not sel.wait(timeout=wait_timeout):
+    if not sel.wait(timeout=effective_wait):
         raise RuntimeError(
-            f"Target element not found within {wait_timeout:.1f}s "
+            f"Target element not found within {effective_wait:.1f}s "
             f"(text={text!r}, id={resource_id!r}, desc={desc!r}, contains={contains})"
         )
 
-    # Guard against mid-flight transition animations (e.g., HyperOS zoom/slide):
-    # wait briefly until the target bounds settle so taps never land on a shifting view.
-    def _read_center() -> tuple[int, int]:
-        info = sel.info
-        b = info.get("bounds", {})
-        return (b.get("left", 0) + b.get("right", 0)) // 2, (b.get("top", 0) + b.get("bottom", 0)) // 2
-
-    cx, cy = _read_center()
-    for _ in range(4):
-        time.sleep(0.08)
-        if not sel.exists:
-            break
-        nx, ny = _read_center()
-        if abs(nx - cx) <= 2 and abs(ny - cy) <= 2:
-            cx, cy = nx, ny
-            break
-        cx, cy = nx, ny
+    # Dynamic bounds-stability guard: exits on 1st poll on fast devices (~80ms),
+    # waits up to 1.5s * timeout_scale on laggy devices with stuttering transitions.
+    cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5 * scale)
 
     if cx > 0 or cy > 0:
         _adb_tap(serial, cx, cy, long_press=long_press)
@@ -200,8 +293,12 @@ def perform_type(
     clear: bool = False,
     enter: bool = False,
     wait_timeout: float = 3.0,
+    timeout_scale: float = 1.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    scale = _clamp_scale(timeout_scale)
+    focus_confirmed: Optional[bool] = None
+
     if index is not None or resource_id is not None or text is not None:
         perform_click(
             serial,
@@ -210,8 +307,14 @@ def perform_type(
             resource_id=resource_id,
             text=text,
             wait_timeout=wait_timeout,
+            timeout_scale=scale,
         )
-        time.sleep(0.15)
+        focus_sel = (
+            _build_selector(d, text=text, resource_id=resource_id)
+            if (resource_id is not None or text is not None)
+            else None
+        )
+        focus_confirmed = _wait_input_focused(d, sel=focus_sel, timeout=1.5 * scale)
 
     if clear:
         d.clear_text()
@@ -224,6 +327,7 @@ def perform_type(
         "typed_len": len(content),
         "cleared": clear,
         "enter": enter,
+        "focus_confirmed": focus_confirmed,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
 
@@ -271,14 +375,25 @@ def scroll_to_element(
     direction: str = "up",
     max_swipes: int = 8,
     click_found: bool = False,
+    serial: Optional[str] = None,
+    timeout_scale: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    scale = _clamp_scale(timeout_scale)
     sel = _build_selector(d, text=text, resource_id=resource_id, desc=desc, contains=contains)
+
+    prev_digest: Optional[str] = None
+    unchanged_swipes = 0
 
     for attempt in range(max_swipes + 1):
         if sel.exists:
             if click_found:
-                sel.click()
+                cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5 * scale, sleep_fn=sleep_fn)
+                if serial and (cx > 0 or cy > 0):
+                    _adb_tap(serial, cx, cy)
+                else:
+                    sel.click()
             return {
                 "ok": True,
                 "found": True,
@@ -286,9 +401,38 @@ def scroll_to_element(
                 "clicked": click_found,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
+
         if attempt < max_swipes:
+            if prev_digest is None:
+                prev_digest = _hierarchy_digest(d)
             perform_swipe(d, direction=direction, scale=0.6)
-            time.sleep(0.25)
+            # Wait for fling inertia + lazy list rendering to settle
+            sleep_fn(0.25 * scale)
+            if sel.exists:
+                continue
+            # On slower devices, poll briefly until hierarchy stops shifting
+            curr_digest = _hierarchy_digest(d)
+            settle_deadline = time.perf_counter() + 0.9 * scale
+            while curr_digest is not None and time.perf_counter() < settle_deadline:
+                if sel.exists:
+                    break
+                sleep_fn(0.12)
+                next_digest = _hierarchy_digest(d)
+                if next_digest == curr_digest:
+                    break
+                curr_digest = next_digest
+
+            if curr_digest is not None and prev_digest is not None:
+                if curr_digest == prev_digest:
+                    unchanged_swipes += 1
+                    if unchanged_swipes >= 2:
+                        raise RuntimeError(
+                            f"Reached end of scrollable area after {attempt + 1} swipes without finding element "
+                            f"(text={text!r}, id={resource_id!r}, desc={desc!r})"
+                        )
+                else:
+                    unchanged_swipes = 0
+                prev_digest = curr_digest
 
     raise RuntimeError(
         f"Element not found after {max_swipes} swipes "
@@ -308,9 +452,12 @@ def wait_for_condition(
     gone: bool = False,
     timeout: float = 10.0,
     poll_interval: float = 0.15,
+    timeout_scale: float = 1.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    deadline = t0 + timeout
+    scale = _clamp_scale(timeout_scale)
+    effective_timeout = timeout * scale
+    deadline = t0 + effective_timeout
     has_ui_sel = any(v is not None for v in (text, resource_id, desc))
     if not has_ui_sel and activity is None and package is None:
         raise ValueError("Provide at least one condition: --text, --id, --desc, --activity, or --package")
@@ -344,7 +491,7 @@ def wait_for_condition(
 
         if time.perf_counter() >= deadline:
             raise RuntimeError(
-                f"Timed out after {timeout:.1f}s waiting for condition "
+                f"Timed out after {effective_timeout:.1f}s waiting for condition "
                 f"(text={text!r}, id={resource_id!r}, desc={desc!r}, activity={activity!r}, pkg={package!r}, gone={gone})"
             )
         time.sleep(poll_interval)

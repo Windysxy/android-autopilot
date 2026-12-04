@@ -65,9 +65,10 @@ aap snap --som               # Screenshot + #N bounding boxes + element legend
 aap install path/to/app-debug.apk --launch com.example.app
 ```
 
-## Multi-Device & JSON Mode
+## Multi-Device, Slow-Device & JSON Mode
 
 - Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`).
+- On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.
 - Pass `--json` before the subcommand (`aap --json tree`, `aap --json click --text "设置"`) for structured machine parsing.
 
 ## Troubleshooting

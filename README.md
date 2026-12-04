@@ -11,6 +11,7 @@
 - **语义 UI 树优先（`aap tree`）**：自动过滤纯容器与不可见节点，输出精简可交互清单并缓存编号 `[1..N]`，配合 `aap click --index N` 毫秒级精准点击。
 - **语义选择器与中文直输（`aap click` / `type` / `scroll-to`）**：支持 `--id`、`--text`、`--desc`、`--contains` 定位，支持中文/Unicode 直接输入，支持滚动查找目标并点击。
 - **条件轮询等待（`aap wait`）**：按元素出现/消失或顶层 Activity 轮询等待，彻底取代盲目 `sleep`。
+- **抗卡顿自适应容错（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击前采用动态坐标稳定校验（快机首轮 ~80ms 放行，卡顿掉帧机最长等至 1.5s×倍率）、输入前轮询焦点就绪（取代硬编码 `sleep`）、滚动后布局稳定与触底早停检测、`dump_hierarchy` 瞬时异常自动重试。
 - **低延迟视觉 + Set-of-Mark 兜底（`aap snap --som`）**：仅在视觉验收或非标准控件场景抓图，自动降采样为轻量 JPEG 并叠加 `#N` 编号框，AI 直接报编号点击，无需心算像素坐标。
 - **结构化系统快照（`aap state` / `notifs` / `logcat`）**：一键返回当前顶层 Activity、屏幕方向、指定包名通知（含 Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`）与最新错误日志。
 - **环境自检与运行时诊断（`aap doctor` + 结构化提示）**：只读检查宿主机 `adb`、设备授权/锁屏/息屏、Android 版本、各厂商输入注入权限（小米/OPPO/vivo/华为精确指引）、动画与常亮状态；运行时自动识别游戏/Canvas 自绘界面（`opaque_ui_surface`）、`FLAG_SECURE` 黑屏截图、`exported="false"` 路由受限与 `INJECT_EVENTS` 拦截，直接向 Agent 给出可转述给用户的修复建议。

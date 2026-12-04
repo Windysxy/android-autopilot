@@ -36,9 +36,10 @@ def _emit(data: Any, as_json: bool, text_fallback: Optional[str] = None) -> None
 
 
 class ContextState:
-    def __init__(self, serial: Optional[str], as_json: bool) -> None:
+    def __init__(self, serial: Optional[str], as_json: bool, timeout_scale: float = 1.0) -> None:
         self.serial = serial
         self.as_json = as_json
+        self.timeout_scale = max(0.5, float(timeout_scale))
 
 
 pass_state = click.make_pass_decorator(ContextState)
@@ -48,10 +49,20 @@ pass_state = click.make_pass_decorator(ContextState)
 @click.version_option(__version__, "-v", "--version")
 @click.option("-s", "--serial", envvar="ANDROID_SERIAL", default=None, help="Target ADB device serial.")
 @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
+@click.option(
+    "--timeout-scale",
+    envvar="AAP_TIMEOUT_SCALE",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Multiply waits and settle windows (e.g. 2.0 for slow/low-end devices).",
+)
+@click.option("--slow", is_flag=True, help="Slow/laggy device preset (ensures timeout-scale >= 2.0).")
 @click.pass_context
-def cli(ctx: click.Context, serial: Optional[str], as_json: bool) -> None:
+def cli(ctx: click.Context, serial: Optional[str], as_json: bool, timeout_scale: float, slow: bool) -> None:
     """Android Autopilot (aap) — Fast, semantic-first Android debugging CLI for AI agents."""
-    ctx.obj = ContextState(serial=serial, as_json=as_json)
+    effective_scale = max(timeout_scale, 2.0) if slow else timeout_scale
+    ctx.obj = ContextState(serial=serial, as_json=as_json, timeout_scale=effective_scale)
 
 
 @cli.command()
@@ -130,6 +141,7 @@ def tree(state: ContextState, interactive_only: bool, max_elements: int, compres
         interactive_only=interactive_only,
         max_elements=max_elements,
         compressed=compressed,
+        timeout_scale=state.timeout_scale,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     if state.as_json:
@@ -198,6 +210,7 @@ def click_cmd(
         contains=contains,
         long_press=long_press,
         wait_timeout=wait_timeout,
+        timeout_scale=state.timeout_scale,
     )
     _emit(res, state.as_json, f"Clicked {res['target']} via {res['method']} ({res['elapsed_ms']} ms)")
 
@@ -233,6 +246,7 @@ def type_cmd(
         text=text,
         clear=clear,
         enter=enter,
+        timeout_scale=state.timeout_scale,
     )
     _emit(res, state.as_json, f"Typed {res['typed_len']} chars ({res['elapsed_ms']} ms)")
 
@@ -268,7 +282,7 @@ def scroll_to_cmd(
     click_found: bool,
 ) -> None:
     """Scroll until a target element appears (and optionally click it)."""
-    _, d = connect_u2(state.serial)
+    serial, d = connect_u2(state.serial)
     res = scroll_to_element(
         d,
         text=text,
@@ -278,6 +292,8 @@ def scroll_to_cmd(
         direction=direction,
         max_swipes=max_swipes,
         click_found=click_found,
+        serial=serial,
+        timeout_scale=state.timeout_scale,
     )
     _emit(res, state.as_json, f"Found after {res['swipes']} swipes ({res['elapsed_ms']} ms)")
 
@@ -320,6 +336,7 @@ def wait(
         contains=not exact,
         gone=gone,
         timeout=timeout,
+        timeout_scale=state.timeout_scale,
     )
     _emit(res, state.as_json, f"Condition matched in {res['elapsed_ms']} ms")
 
