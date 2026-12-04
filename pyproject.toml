@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "android-autopilot"
+version = "0.1.0"
+description = "Fast, semantic-first Android UI automation & debugging CLI designed for AI agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Windysxy" }]
+keywords = ["android", "adb", "uiautomator2", "ai-agent", "automation", "debugging"]
+dependencies = [
+    "click>=8.1.7",
+    "uiautomator2>=3.2.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+android-autopilot = "android_autopilot.cli:main"
+aap = "android_autopilot.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/android_autopilot"]

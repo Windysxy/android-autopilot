@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import re
+import time
+from typing import Any, Optional
+
+from .device import find_adb, list_devices, resolve_serial, run_adb
+
+
+def oem_input_permission_hint(manufacturer: str, brand: str = "") -> str:
+    combined = f"{manufacturer} {brand}".lower()
+    if any(k in combined for k in ("xiaomi", "redmi", "poco", "blackshark")):
+        return (
+            "Xiaomi/HyperOS blocks ADB input injection by default. "
+            "Ask the user to enable: Settings -> Developer options -> 'USB debugging (Security settings)'."
+        )
+    if any(k in combined for k in ("oppo", "realme", "oneplus")):
+        return (
+            "ColorOS/OxygenOS may block ADB input/install. "
+            "Ask the user to enable 'Disable permission monitoring' in Developer options."
+        )
+    if any(k in combined for k in ("vivo", "iqoo")):
+        return (
+            "OriginOS/FuntouchOS may block ADB input injection. "
+            "Ask the user to enable 'USB debugging (Security settings)' / 'Allow simulated clicks' in Developer options."
+        )
+    if any(k in combined for k in ("huawei", "honor")):
+        return (
+            "EMUI/MagicOS may block ADB input injection. "
+            "Ask the user to enable 'Allow ADB debugging in charge only mode' and 'Monitoring ADB install' off in Developer options."
+        )
+    return (
+        "Device denied INJECT_EVENTS permission. "
+        "Ask the user to verify USB debugging security permissions in Developer options."
+    )
+
+
+def detect_opaque_surface(xml_content: str, interactive_count: int) -> Optional[dict[str, str]]:
+    """Detect Unity/Unreal/Canvas game surfaces that expose no actionable accessibility nodes."""
+    if interactive_count > 1:
+        return None
+    lower = (xml_content or "").lower()
+    if any(marker in lower for marker in ("surfaceview", "glsurfaceview", "unityplayer", "unrealengine")):
+        return {
+            "code": "opaque_ui_surface",
+            "message": "Current screen appears to be a Canvas/Game/SurfaceView with no exposed Android accessibility nodes.",
+            "hint": "Use `aap snap` for visual inspection and `aap click --xy x,y` for interaction.",
+        }
+    return None
+
+
+def detect_non_exported_error(stderr: str, stdout: str) -> Optional[dict[str, str]]:
+    combined = f"{stdout}\n{stderr}"
+    if "Permission Denial" in combined and "not exported" in combined:
+        return {
+            "code": "activity_not_exported",
+            "message": "Target Activity is not exported (android:exported=false) and cannot be started directly via ADB.",
+            "hint": "Launch the app launcher package (`aap open <pkg>`) and navigate via UI, or add a debug-only DeepLink route in src/debug/.",
+        }
+    return None
+
+
+def detect_inject_events_error(stderr: str, manufacturer: str = "") -> Optional[dict[str, str]]:
+    if "INJECT_EVENTS" in (stderr or "") or "SecurityException" in (stderr or ""):
+        return {
+            "code": "input_injection_denied",
+            "message": "ADB input injection was rejected by the device.",
+            "hint": oem_input_permission_hint(manufacturer),
+        }
+    return None
+
+
+def is_solid_black_image(img: Any) -> bool:
+    """Return True if an RGB PIL image is completely solid black (screen off or FLAG_SECURE)."""
+    rgb = img.convert("RGB")
+    extrema = rgb.getextrema()
+    return all(lo == 0 and hi == 0 for lo, hi in extrema)
+
+
+def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    checks: dict[str, Any] = {}
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+
+    # 1. Host ADB check
+    try:
+        adb_path = find_adb()
+        ver_res = run_adb(["version"], check=False)
+        first_line = ver_res.stdout.splitlines()[0].strip() if ver_res.stdout else ""
+        checks["host_adb"] = {"ok": True, "path": adb_path, "version": first_line}
+    except Exception as exc:
+        checks["host_adb"] = {"ok": False, "error": str(exc)}
+        errors.append(
+            {
+                "code": "adb_missing",
+                "message": "adb executable not found on host.",
+                "hint": "Install Android Platform Tools (e.g. `brew install android-platform-tools`) and ensure `adb` is in PATH.",
+            }
+        )
+        return {
+            "ok": False,
+            "checks": checks,
+            "errors": errors,
+            "warnings": warnings,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    # 2. Device connectivity & authorization check
+    all_devs = list_devices(detailed=False)
+    online = [d for d in all_devs if d.state == "device"]
+    unauthorized = [d for d in all_devs if d.state == "unauthorized"]
+    offline = [d for d in all_devs if d.state == "offline"]
+    checks["devices"] = {
+        "online": len(online),
+        "unauthorized": [d.serial for d in unauthorized],
+        "offline": [d.serial for d in offline],
+    }
+
+    if unauthorized:
+        errors.append(
+            {
+                "code": "device_unauthorized",
+                "message": f"Device(s) unauthorized: {', '.join(d.serial for d in unauthorized)}",
+                "hint": "Ask the user to unlock the device and tap 'Allow USB debugging' on the prompt.",
+            }
+        )
+    if offline:
+        warnings.append(
+            {
+                "code": "device_offline",
+                "message": f"Device(s) offline: {', '.join(d.serial for d in offline)}",
+                "hint": "Try `adb reconnect` or replug the USB cable.",
+            }
+        )
+
+    try:
+        resolved = resolve_serial(serial)
+    except Exception as exc:
+        errors.append({"code": "device_selection_failed", "message": str(exc), "hint": "Connect one online device or pass `-s <serial>`."})
+        return {
+            "ok": False,
+            "checks": checks,
+            "errors": errors,
+            "warnings": warnings,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    checks["target_serial"] = resolved
+    if ":" in resolved:
+        warnings.append(
+            {
+                "code": "wireless_adb",
+                "message": f"Connected over wireless ADB ({resolved}).",
+                "hint": "Works normally, but USB connection is recommended for lowest screenshot latency.",
+            }
+        )
+
+    # 3. Device properties, OS version, screen/lock state, animations, stay-on
+    prop_cmd = (
+        "getprop ro.product.manufacturer; "
+        "getprop ro.product.brand; "
+        "getprop ro.product.model; "
+        "getprop ro.build.version.release; "
+        "getprop ro.build.version.sdk; "
+        "getprop ro.mi.os.version.name; "
+        "settings get global animator_duration_scale; "
+        "settings get global stay_on_while_plugged_in; "
+        "dumpsys power | grep -m1 'mWakefulness='; "
+        "dumpsys window policy | grep -m1 -E 'showing=|isStatusBarKeyguard|mDreamingLockscreen'"
+    )
+    meta = run_adb(["shell", prop_cmd], serial=resolved, check=False)
+    lines = [ln.strip() for ln in meta.stdout.splitlines()]
+    manufacturer = lines[0] if len(lines) > 0 else ""
+    brand = lines[1] if len(lines) > 1 else ""
+    model = lines[2] if len(lines) > 2 else ""
+    android_rel = lines[3] if len(lines) > 3 else ""
+    sdk_str = lines[4] if len(lines) > 4 else ""
+    mi_os = lines[5] if len(lines) > 5 else ""
+    anim_scale = lines[6] if len(lines) > 6 else ""
+    stay_on = lines[7] if len(lines) > 7 else ""
+    wakefulness = "Unknown"
+    keyguard_locked = False
+    for ln in lines[8:]:
+        if "mWakefulness=" in ln:
+            wakefulness = ln.split("mWakefulness=", 1)[1].strip()
+        if "showing=true" in ln.lower():
+            keyguard_locked = True
+
+    sdk_int = int(sdk_str) if sdk_str.isdigit() else 0
+    checks["device_info"] = {
+        "manufacturer": manufacturer,
+        "brand": brand,
+        "model": model,
+        "android_release": android_rel,
+        "sdk": sdk_int,
+        "oem_os": mi_os or None,
+        "wakefulness": wakefulness,
+        "keyguard_locked": keyguard_locked,
+        "animator_duration_scale": anim_scale,
+        "stay_on_while_plugged_in": stay_on,
+    }
+
+    if sdk_int and sdk_int < 21:
+        errors.append(
+            {
+                "code": "android_version_unsupported",
+                "message": f"Android API {sdk_int} is below the minimum supported API 21 (Android 5.0).",
+                "hint": "Use an Android 5.0+ device or emulator.",
+            }
+        )
+
+    if wakefulness in ("Asleep", "Dozing"):
+        warnings.append(
+            {
+                "code": "screen_asleep",
+                "message": f"Device screen is currently {wakefulness}.",
+                "hint": "Run `aap key wakeup` (and ask the user to unlock if a PIN/biometric lock is set).",
+            }
+        )
+    if keyguard_locked:
+        warnings.append(
+            {
+                "code": "device_locked",
+                "message": "Device lockscreen/keyguard appears active.",
+                "hint": "If secured by PIN/fingerprint, ask the user to unlock the device before running UI automation.",
+            }
+        )
+
+    if anim_scale not in ("0", "0.0"):
+        warnings.append(
+            {
+                "code": "animations_enabled",
+                "message": f"System animations are enabled (animator_duration_scale={anim_scale or '1.0'}).",
+                "hint": "Run `aap prep` to disable animations for ~25-40% faster transitions and zero animation drift.",
+            }
+        )
+
+    if stay_on in ("", "0", "null"):
+        warnings.append(
+            {
+                "code": "stay_awake_disabled",
+                "message": "USB stay-awake is disabled; device may sleep mid-session.",
+                "hint": "Run `aap prep` to keep the screen awake while plugged in over USB.",
+            }
+        )
+
+    # 4. Input injection check
+    key_test = run_adb(["shell", "input", "keyevent", "KEYCODE_UNKNOWN"], serial=resolved, check=False)
+    stderr = (key_test.stderr or "").strip()
+    if key_test.returncode == 0 and "INJECT_EVENTS" not in stderr:
+        checks["input_injection"] = {"ok": True}
+    else:
+        checks["input_injection"] = {"ok": False, "error": stderr or f"exit {key_test.returncode}"}
+        errors.append(
+            {
+                "code": "input_injection_denied",
+                "message": f"ADB input injection failed ({stderr or f'exit {key_test.returncode}'}).",
+                "hint": oem_input_permission_hint(manufacturer, brand),
+            }
+        )
+
+    # 5. uiautomator2 daemon & hierarchy check
+    try:
+        import uiautomator2 as u2
+
+        t_u2 = time.perf_counter()
+        d = u2.connect(resolved)
+        xml = d.dump_hierarchy(compressed=False)
+        u2_ms = round((time.perf_counter() - t_u2) * 1000, 1)
+        checks["uiautomator2"] = {"ok": len(xml) > 0, "xml_bytes": len(xml), "elapsed_ms": u2_ms}
+        if not xml:
+            errors.append(
+                {
+                    "code": "u2_empty_hierarchy",
+                    "message": "uiautomator2 returned an empty UI hierarchy.",
+                    "hint": "Ensure no other UIAutomator/Appium process is competing on the device.",
+                }
+            )
+    except Exception as exc:
+        checks["uiautomator2"] = {"ok": False, "error": str(exc)}
+        errors.append(
+            {
+                "code": "u2_connection_failed",
+                "message": f"Failed to initialize uiautomator2 on device: {exc}",
+                "hint": "Check if OEM security settings blocked ATX/uiautomator2 installation, or run `aap prep`.",
+            }
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "ready_optimal": len(errors) == 0 and len(warnings) == 0,
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
