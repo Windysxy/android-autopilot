@@ -129,6 +129,14 @@ def test_wait_input_focused_graceful_fallback_on_custom_view():
     assert _wait_input_focused(_FocusDevice(exists_after=999), sel=sel, timeout=0.3, sleep_fn=clock.sleep, clock_fn=clock) is False
 
 
+def test_wait_input_focused_recovers_when_trigger_selector_disappears():
+    """Clicking a search bar trigger opens a new screen where old `sel.info` raises; global focused check must still run."""
+    clock = _FakeClock()
+    gone_sel = _SequenceSelector([RuntimeError("UiObjectNotFoundError: search_action_bar gone")])
+    assert _wait_input_focused(_FocusDevice(exists_after=2), sel=gone_sel, timeout=1.5, sleep_fn=clock.sleep, clock_fn=clock) is True
+    assert clock.now < 0.2
+
+
 class _FlakyDumpDevice:
     def __init__(self, outcomes: list[object]) -> None:
         self._outcomes = list(outcomes)

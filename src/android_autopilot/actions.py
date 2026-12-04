@@ -183,11 +183,16 @@ def _wait_input_focused(
     """
     deadline = clock_fn() + max(poll_interval, timeout)
     while True:
-        try:
-            if sel is not None:
+        if sel is not None:
+            try:
                 info = sel.info
                 if isinstance(info, dict) and info.get("focused"):
                     return True
+            except Exception:
+                # Clicking a search-bar trigger often navigates to a new EditText screen;
+                # fall through to check global focused widget instead of skipping it.
+                pass
+        try:
             if d(focused=True).exists:
                 return True
         except Exception:
