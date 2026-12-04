@@ -136,3 +136,23 @@
 - **下一步优化空间**：
   1. 在 `DebugBridgeProvider` 增加 `batch` 方法（单次 `content call` 同时执行「改配置 + 读状态」），可将场景 2 从 **4.83s 压至 ~1.3s**；
   2. 在 `android-autopilot` v0.2 引入本地常驻连接或由 `aap` 内置 `aap route` / `aap bridge` 指令复用调试通道，可将场景 1 进一步压进 **~1.2–1.5s**。
+
+---
+
+## 七、跨版本与低配卡顿设备补充验证（Android 11 / API 30）
+
+为验证方向二（`DebugRouterActivity` + `DebugBridgeProvider`）在旧版系统与低配设备上的稳定性与提速收益，在 **Android 11（API 30）arm64-v8a 低配模拟机（1 vCPU / 2 GB RAM / SwiftShader 软渲染 GPU，`1080×2280` 竖屏）** 上直接安装同一份单 ABI `alphaDebug` 包执行对照实测：
+
+| 测试项（Android 11 / API 30 弱机，1.0x 动画） | 中位数耗时 | 通过率 | 说明 |
+|---|---:|---:|---|
+| `DebugBridgeProvider --method state` | **475.1 ms** | 3/3 | AOSP 环境下 `/system/bin/content` 较 HyperOS（1,254 ms）快 **2.64×** |
+| 直达非导出页 `app-debug://clash/traffic_stats?open_current=true` | **596.2 ms** | 3/3 | 跨 6 个 Android 大版本（API 30 → 37）均稳定生效 |
+| 仅方向一 `aap` UI 遍历（`Main → Settings → App → 校验`） | 4,574.0 ms | 3/3 | 作为同机对照基线 |
+| **方向一 + 方向二联合（直达 `app_settings` + `aap tree -i` + `DebugBridgeProvider state`）** | **1,578.7 ms** | **3/3** | 较同机纯 UI 遍历提速 **2.90×**（且多完成内部状态 JSON 断言） |
+
+---
+
+## 八、测试覆盖边界与已知局限
+
+- **已实测验证**：Xiaomi Pad 7 Ultra（HyperOS 4.0 / Android 17，横屏）与 AOSP Google APIs 低配模拟机（Android 11 / API 30，竖屏，1 vCPU + SwiftShader）；样板工程为 ClashMetaForAndroid（原生 Android View/XML）。
+- **适用范围与待补测项**：方向二适用于可控制源码的自研 Android 应用（严格隔离于 `src/debug/`）；对于不可改源码的第三方商业 App，仅能复用公开 URL Scheme/DeepLink 搭配方向一 `aap` 语义流。Jetpack Compose `testTag` 契约与多厂商 ROM（OPPO/vivo/三星/华为）实测矩阵有待后续补充。

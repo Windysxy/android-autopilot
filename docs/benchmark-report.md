@@ -87,3 +87,25 @@
 ### v0.2 可继续压榨的性能空间
 - **CLI 进程冷启动开销**：当前 5 步测试连续调用了 ~10 次独立 `aap` 子进程，每次 Python 启动 + `u2` 建连约占 150–250ms（合计约 2.0s）。
 - **演进方向**：后续增加 **`aap batch`（单进程批量执行多步指令）** 或 **本地 Unix Socket 常驻守护进程 / MCP Server**，消除重复进程启动开销后，同一 5 步端到端场景预计可进一步压缩至 **1.5–2.0s**。
+
+---
+
+## 六、跨版本与低配卡顿设备补充验证（Android 11 / API 30）
+
+为验证方案脱离旗舰设备后的普适性与抗卡顿能力，额外在 **Android 11（API 30）arm64-v8a 低配模拟机（1 vCPU / 2 GB RAM / SwiftShader 纯软件 GPU 渲染，`1080×2280` 竖屏）** 上进行了跨版本与重度卡顿压测（搭配 `aap` 抗卡顿自适应升级：`--slow` / `--timeout-scale`、动态坐标稳定等待、焦点轮询与滚动触底早停）：
+
+| 测试项（Android 11 / API 30 弱机） | 实测结果 | 通过率 | 说明 |
+|---|---|---:|---|
+| `aap doctor` / `aap state` / `aap tree -i` | `state` **214.1 ms** / `tree -i` **197.3 ms**（738 B） | 3/3 | Android 11 `dumpsys` 与语义树一次兼容；对照原生 `uiautomator dump` 返回 `rc=137 Killed` |
+| 端到端 UI 遍历（1.0x 动画：`Main → Settings → App → 校验`） | 中位数 **4,574.0 ms**（4.36–4.87s） | 3/3 | 0 截图，语义定位稳定命中 |
+| **重度卡顿压测**（1 vCPU + SwiftShader + **2.0x 慢动画** + `aap --slow`） | 中位数 **4,445.2 ms**（4.33–4.50s） | **3/3** | 动态坐标稳定校验覆盖掉帧拖尾动画，无误触、无超时 |
+| 滚动查找与触底早停（系统设置长列表） | 查找命中 **1,253.6 ms**（1 次滑动）；不存在项第 3 滑触底早停 | 通过 | 避免盲目滑满 `max_swipes` |
+| 焦点轮询输入（系统设置搜索栏 `aap --slow type`） | **1,316.7 ms**，`focus_confirmed=true`，零丢字 | 通过 | 实测暴露「点击搜索触发器跳新页导致原 selector 消失」Bug 并已当场修复（修复前超时 4.36s） |
+
+---
+
+## 七、测试覆盖边界与已知局限
+
+- **已实测验证**：Xiaomi Pad 7 Ultra（HyperOS 4.0 / Android 17，横屏）与 AOSP Google APIs 低配模拟机（Android 11 / API 30，竖屏，1 vCPU + SwiftShader 软渲染）；被测页面为原生 Android View/XML 应用与系统设置。
+- **尚未系统验证（后续矩阵补齐）**：三星 One UI / OPPO ColorOS / vivo OriginOS / 华为 HarmonyOS 真机差异，以及 Jetpack Compose、WebView/H5、Flutter、微信小程序等非原生 View 渲染框架下的语义树完整度。
+- **使用前提**：`aap` 面向开发/测试联调场景，依赖开发者选项与 USB/无线调试（国产 ROM 需开启「USB 调试（安全设置）」以允许点击注入），不依赖 Root。
