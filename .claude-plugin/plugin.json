@@ -1,0 +1,25 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "android-autopilot",
+  "version": "0.1.0",
+  "description": "Fast, semantic-first Android UI automation & debugging skills (android-autopilot CLI + android-ai-friendly engineering playbook).",
+  "author": {
+    "name": "Windysxy"
+  },
+  "homepage": "https://github.com/Windysxy/android-autopilot",
+  "repository": "https://github.com/Windysxy/android-autopilot",
+  "license": "MIT",
+  "keywords": [
+    "android",
+    "adb",
+    "uiautomator2",
+    "ai-agent",
+    "automation",
+    "debugging",
+    "mobile-testing"
+  ],
+  "skills": [
+    "./skills/android-autopilot",
+    "./skills/android-ai-friendly"
+  ]
+}

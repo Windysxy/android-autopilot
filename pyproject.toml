@@ -5,12 +5,36 @@ build-backend = "hatchling.build"
 [project]
 name = "android-autopilot"
 version = "0.1.0"
-description = "Fast, semantic-first Android UI automation & debugging CLI designed for AI agents."
+description = "Fast, semantic-first Android UI automation & debugging CLI + Agent Skills designed for AI coding agents."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Windysxy" }]
-keywords = ["android", "adb", "uiautomator2", "ai-agent", "automation", "debugging"]
+keywords = [
+    "android",
+    "adb",
+    "uiautomator2",
+    "ai-agent",
+    "agent-skills",
+    "automation",
+    "debugging",
+    "mobile-testing",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "click>=8.1.7",
     "uiautomator2>=3.2.0",
@@ -22,9 +46,27 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Windysxy/android-autopilot"
+Repository = "https://github.com/Windysxy/android-autopilot"
+Issues = "https://github.com/Windysxy/android-autopilot/issues"
+Changelog = "https://github.com/Windysxy/android-autopilot/blob/main/CHANGELOG.md"
+
 [project.scripts]
 android-autopilot = "android_autopilot.cli:main"
 aap = "android_autopilot.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/android_autopilot"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/skills",
+    "/docs",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
