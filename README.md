@@ -18,7 +18,9 @@
 |---|---:|---:|---:|---:|---:|
 | 传统 Raw ADB 视觉闭环（预填坐标，1.0x） | 8.12s | ~14.1s | 1,184.7 KB | 3 | 3/3 |
 | 传统 Raw ADB `uiautomator dump`（1.0x） | 12.99s | ~13.0s | 759.2 KB | 0 | 3/3 |
-| **仅方向一 `aap` 语义流**（1.0x / 0.0x） | **6.58s / 4.92s** | **~6.6s / ~4.9s** | **2.4 KB（-99.8%）** | **0** | **3/3** |
+| **仅方向一 `aap` 语义流（v0.1 多进程）**（1.0x / 0.0x） | **6.58s / 4.92s** | **~6.6s / ~4.9s** | **2.4 KB（-99.8%）** | **0** | **3/3** |
+| **仅方向一 `aap` v0.2（`daemon` 单命令自动加速）**（1.0x / 0.0x） | **3.13s / 1.99s** | **~3.1s / ~2.0s** | **2.4 KB（-99.8%）** | **0** | **3/3** |
+| **仅方向一 `aap` v0.2（`daemon + batch` 单轮批量）**（1.0x / 0.0x） | **3.14s / 1.56s** | **~3.1s / ~1.6s（-89%）** | **2.4 KB（-99.8%）** | **0** | **3/3** |
 | **方向一 `aap` + 方向二 `android-ai-friendly`**（默认 1.0x） | **2.58s** | **~2.6s（-82%）** | **1.8 KB（-99.85%）** | **0** | **3/3** |
 
 > 跨版本补充：在 Android 11（API 30）1 vCPU 低配模拟机上，联合方案仅需 **1.58s**（较同机纯 UI 遍历 4.57s 提速 **2.90×**）；在人为开启 2.0x 慢动画的重度卡顿压测下，`aap --slow` 仍保持 **3/3 全部通过**。完整数据与适用边界见下方两篇评测报告。
@@ -79,7 +81,8 @@ ln -s /path/to/android-autopilot/skills/android-ai-friendly ~/.gemini/config/ski
 - **语义 UI 树优先（`aap tree`）**：自动过滤纯容器与不可见节点，输出精简可交互清单并缓存编号 `[1..N]`，配合 `aap click --index N` 毫秒级精准点击。
 - **语义选择器与中文直输（`aap click` / `type` / `scroll-to`）**：支持 `--id`、`--text`、`--desc`、`--contains` 定位，支持中文/Unicode 直接输入，支持滚动查找目标并点击。
 - **条件轮询等待（`aap wait`）**：按元素出现/消失或顶层 Activity 轮询等待，彻底取代盲目 `sleep`。
-- **抗卡顿自适应容错（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击前采用动态坐标稳定校验（快机首轮 ~80ms 放行，卡顿掉帧机最长等至 `1.5s × 倍率`）、输入前轮询焦点就绪（含跨页搜索栏全局回退）、滚动后布局稳定与触底早停检测、`dump_hierarchy` 瞬时异常自动重试。
+- **抗卡顿自适应容错（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击前采用动态 4 边坐标稳定校验（自动过滤缩放入场 `<12px` 折叠帧与滑入转场屏外坐标，快机首轮 ~80ms 放行，卡顿掉帧机最长等至 `1.5s × 倍率`）、输入前轮询焦点就绪（含跨页搜索栏全局回退）、滚动后布局稳定与触底早停检测、`dump_hierarchy` 瞬时异常自动重试。
+- **零冷启动极速执行（`aap batch` + `aap daemon`）**：支持单进程批量执行多步脚本/JSON（`aap batch`）以及本地 Unix Socket 常驻守护进程（`aap daemon start`），普通 `aap` 命令自动走 ~25ms 轻量客户端复用热 `uiautomator2` 连接，5 步端到端耗时从 4.92s 压至 **1.56s**。
 - **低延迟视觉 + Set-of-Mark 兜底（`aap snap --som`）**：仅在视觉验收或非标准控件场景抓图，自动降采样为轻量 JPEG 并叠加 `#N` 编号框，AI 直接报编号点击，无需心算像素坐标。
 - **结构化系统快照（`aap state` / `notifs` / `logcat`）**：一键返回当前顶层 Activity、屏幕方向、指定包名通知（含 Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`）与最新错误日志。
 - **环境自检与运行时诊断（`aap doctor` + 结构化提示）**：只读检查宿主机 `adb`、设备授权/锁屏/息屏、Android 版本、各厂商输入注入权限（小米/OPPO/vivo/华为精确指引）、动画与常亮状态；运行时自动识别游戏/Canvas 自绘界面（`opaque_ui_surface`）、`FLAG_SECURE` 黑屏截图、`exported="false"` 路由受限与 `INJECT_EVENTS` 拦截。
@@ -121,6 +124,12 @@ aap state --pkg com.example.app
 # 视觉验收或 Set-of-Mark 编号截图
 aap snap
 aap snap --som
+
+# 极速多步执行：单进程批量（零常驻）或开启本地 Unix Socket 常驻守护进程
+aap batch -c 'open com.example.app; wait --activity MainActivity; click --text "设置"; tree -i'
+aap daemon start   # 开启后，所有普通单条 `aap` 命令自动走本地 Socket 复用热连接
+aap daemon status
+aap daemon stop
 ```
 
 ---

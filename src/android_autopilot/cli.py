@@ -20,10 +20,7 @@ from .actions import (
     wait_for_condition,
 )
 from .device import connect_u2, list_devices, resolve_serial, run_adb
-from .diagnostics import run_doctor
 from .inspect import get_logcat, get_notifications, inspect_device_state
-from .setup_device import prepare_device
-from .vision import capture_snapshot
 
 
 def _emit(data: Any, as_json: bool, text_fallback: Optional[str] = None) -> None:
@@ -58,8 +55,16 @@ pass_state = click.make_pass_decorator(ContextState)
     help="Multiply waits and settle windows (e.g. 2.0 for slow/low-end devices).",
 )
 @click.option("--slow", is_flag=True, help="Slow/laggy device preset (ensures timeout-scale >= 2.0).")
+@click.option("--no-daemon", is_flag=True, help="Bypass local Unix socket daemon and execute directly.")
 @click.pass_context
-def cli(ctx: click.Context, serial: Optional[str], as_json: bool, timeout_scale: float, slow: bool) -> None:
+def cli(
+    ctx: click.Context,
+    serial: Optional[str],
+    as_json: bool,
+    timeout_scale: float,
+    slow: bool,
+    no_daemon: bool,
+) -> None:
     """Android Autopilot (aap) — Fast, semantic-first Android debugging CLI for AI agents."""
     effective_scale = max(timeout_scale, 2.0) if slow else timeout_scale
     ctx.obj = ContextState(serial=serial, as_json=as_json, timeout_scale=effective_scale)
@@ -85,6 +90,8 @@ def devices(state: ContextState) -> None:
 @pass_state
 def doctor(state: ContextState) -> None:
     """Run read-only host & device pre-flight checks (ADB, OEM input perms, OS version, animations, lockscreen)."""
+    from .diagnostics import run_doctor
+
     res = run_doctor(state.serial)
     if state.as_json:
         _emit(res, True)
@@ -119,6 +126,8 @@ def doctor(state: ContextState) -> None:
 @pass_state
 def prep(state: ContextState, no_animations: bool, stay_awake: bool) -> None:
     """Prepare a test device (disable animations, keep awake, verify uiautomator2 & input permissions)."""
+    from .setup_device import prepare_device
+
     serial, d = connect_u2(state.serial)
     res = prepare_device(serial, d, disable_animations=no_animations, stay_awake=stay_awake)
     _emit(res, state.as_json)
@@ -369,6 +378,8 @@ def open_cmd(state: ContextState, target: str) -> None:
 @pass_state
 def snap(state: ContextState, output_path: Optional[str], max_width: int, quality: int, som: bool) -> None:
     """Capture a fast downscaled screenshot (optionally with Set-of-Mark #N boxes)."""
+    from .vision import capture_snapshot
+
     serial, d = connect_u2(state.serial)
     res = capture_snapshot(
         serial,
@@ -460,6 +471,110 @@ def install(state: ContextState, apk_path: str, launch: Optional[str]) -> None:
         payload["launched"] = open_target(serial, d, launch)
     payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     _emit(payload, state.as_json, f"Installed {apk_path} -> {payload['output']} ({payload['elapsed_ms']} ms)")
+
+
+@cli.command(name="batch")
+@click.argument("script_file", required=False, default=None)
+@click.option("-c", "--commands", "commands_text", default=None, help="Inline semicolon/newline-separated commands or JSON array.")
+@click.option("-f", "--file", "file_path", default=None, help="Read steps from file path or '-' for stdin (lines or JSON array).")
+@click.option("--continue-on-error", is_flag=True, help="Keep running subsequent steps if a step fails.")
+@pass_state
+def batch_cmd(
+    state: ContextState,
+    script_file: Optional[str],
+    commands_text: Optional[str],
+    file_path: Optional[str],
+    continue_on_error: bool,
+) -> None:
+    """Execute multiple aap steps in a single process reusing one uiautomator2 connection."""
+    from .batch import parse_batch_steps, run_batch
+
+    resolved_file = file_path or script_file
+    if commands_text is None and resolved_file is None:
+        if not sys.stdin.isatty():
+            resolved_file = "-"
+        else:
+            raise click.UsageError("Provide steps via `-c \"cmd1; cmd2\"`, `-f file`, or pipe via stdin (`aap batch -`).")
+
+    steps = parse_batch_steps(commands_text=commands_text, file_path=resolved_file)
+    res = run_batch(
+        cli,
+        steps=steps,
+        serial=state.serial,
+        timeout_scale=state.timeout_scale,
+        continue_on_error=continue_on_error,
+        step_json=state.as_json,
+    )
+    if state.as_json:
+        _emit(res, True)
+    else:
+        status = "OK" if res["ok"] else "FAILED"
+        lines = [f"# Batch {status}: {res['steps_passed']}/{res['steps_total']} passed ({res['elapsed_ms']} ms)"]
+        for r in res["results"]:
+            cmd_str = " ".join(r["cmd"])
+            mark = "OK" if r["ok"] else "FAIL"
+            lines.append(f"[{r['step']}] {mark} ({r['elapsed_ms']} ms) {cmd_str}")
+            if r.get("output"):
+                for ln in str(r["output"]).splitlines():
+                    lines.append(f"    {ln}")
+            if r.get("error"):
+                lines.append(f"    Error: {r['error']}")
+        click.echo("\n".join(lines))
+    if not res["ok"]:
+        sys.exit(1)
+
+
+@cli.group()
+def daemon() -> None:
+    """Manage the local Unix-socket daemon to eliminate per-command startup & u2 connect latency."""
+
+
+@daemon.command(name="start")
+@click.option("--idle-timeout", type=int, default=1800, show_default=True, help="Auto-exit after N idle seconds (0 disables).")
+@click.option("--foreground", is_flag=True, help="Run daemon in foreground instead of detaching.")
+@pass_state
+def daemon_start(state: ContextState, idle_timeout: int, foreground: bool) -> None:
+    """Start the local background daemon (subsequent `aap` calls auto-route through it)."""
+    from .daemon import start_daemon
+
+    res = start_daemon(idle_timeout=idle_timeout, foreground=foreground)
+    msg = (
+        f"Daemon already running (pid={res.get('pid')}, socket={res['socket']})"
+        if res.get("already_running")
+        else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}, idle_timeout={idle_timeout}s)"
+    )
+    _emit(res, state.as_json, msg)
+
+
+@daemon.command(name="stop")
+@pass_state
+def daemon_stop(state: ContextState) -> None:
+    """Stop the local background daemon."""
+    from .daemon import stop_daemon
+
+    res = stop_daemon()
+    msg = f"Daemon stopped (socket={res['socket']})" if res["stopped"] else f"Daemon was not running (socket={res['socket']})"
+    _emit(res, state.as_json, msg)
+
+
+@daemon.command(name="status")
+@pass_state
+def daemon_status_cmd(state: ContextState) -> None:
+    """Check whether the local background daemon is running."""
+    from .daemon import daemon_status
+
+    res = daemon_status()
+    if state.as_json:
+        _emit(res, True)
+        return
+    if res["running"]:
+        cached = ", ".join(res.get("cached_devices") or []) or "(none)"
+        click.echo(
+            f"Daemon RUNNING (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
+            f"requests={res.get('requests_served')}, cached_u2={cached}, socket={res['socket']})"
+        )
+    else:
+        click.echo(f"Daemon STOPPED (socket={res['socket']})")
 
 
 def main() -> None:

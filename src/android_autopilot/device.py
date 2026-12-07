@@ -4,9 +4,13 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import uiautomator2 as u2
+if TYPE_CHECKING:
+    import uiautomator2 as u2
+
+_ADB_PATH_CACHE: Optional[str] = None
+_U2_CACHE: dict[str, Any] = {}
 
 
 @dataclass
@@ -21,8 +25,12 @@ class DeviceSummary:
 
 
 def find_adb() -> str:
+    global _ADB_PATH_CACHE
+    if _ADB_PATH_CACHE and os.path.isfile(_ADB_PATH_CACHE):
+        return _ADB_PATH_CACHE
     adb = shutil.which("adb")
     if adb:
+        _ADB_PATH_CACHE = adb
         return adb
     candidates = [
         os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
@@ -30,6 +38,7 @@ def find_adb() -> str:
     ]
     for path in candidates:
         if os.path.isfile(path) and os.access(path, os.X_OK):
+            _ADB_PATH_CACHE = path
             return path
     raise RuntimeError("adb not found in PATH or standard Android SDK locations")
 
@@ -110,7 +119,24 @@ def resolve_serial(serial: Optional[str] = None) -> str:
     return online[0].serial
 
 
-def connect_u2(serial: Optional[str] = None) -> tuple[str, u2.Device]:
+def connect_u2(serial: Optional[str] = None, use_cache: bool = True) -> tuple[str, "u2.Device"]:
     resolved = resolve_serial(serial)
+    if use_cache and resolved in _U2_CACHE:
+        return resolved, _U2_CACHE[resolved]
+    import uiautomator2 as u2
+
     device = u2.connect(resolved)
+    if use_cache:
+        _U2_CACHE[resolved] = device
     return resolved, device
+
+
+def invalidate_u2(serial: Optional[str] = None) -> None:
+    if serial is None:
+        _U2_CACHE.clear()
+    else:
+        _U2_CACHE.pop(serial, None)
+
+
+def cached_u2_serials() -> list[str]:
+    return sorted(_U2_CACHE.keys())

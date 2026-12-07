@@ -63,11 +63,26 @@ aap snap --som               # Screenshot + #N bounding boxes + element legend
 
 # 6. Install APK
 aap install path/to/app-debug.apk --launch com.example.app
+
+# 7. Eliminate per-command startup latency (v0.2: batch & local Unix-socket daemon)
+aap daemon start             # Start persistent local daemon; all `aap` calls auto-route through it
+aap daemon status            # Inspect daemon PID, uptime, cached u2 devices
+aap daemon stop              # Stop daemon (also auto-exits after 30 min idle)
+aap batch -c 'open com.example.app; wait --activity MainActivity; click --text "设置"; wait --activity SettingsActivity; tree -i'
+aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin
+open com.example.app
+wait --activity MainActivity --timeout 5
+click --text "设置"
+wait --activity SettingsActivity --timeout 5
+tree -i
+EOF
 ```
 
 ## Multi-Device, Slow-Device & JSON Mode
 
 - Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`).
+- Pass `--no-daemon` (or `AAP_NO_DAEMON=1`) to bypass a running local daemon for a specific call.
+- On multi-step debugging sessions, run `aap daemon start` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**.
 - On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.
 - Pass `--json` before the subcommand (`aap --json tree`, `aap --json click --text "设置"`) for structured machine parsing.
 

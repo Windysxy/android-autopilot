@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "android-autopilot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, semantic-first Android UI automation & debugging CLI + Agent Skills designed for AI coding agents."
 readme = "README.md"
 license = "MIT"
@@ -53,8 +53,8 @@ Issues = "https://github.com/Windysxy/android-autopilot/issues"
 Changelog = "https://github.com/Windysxy/android-autopilot/blob/main/CHANGELOG.md"
 
 [project.scripts]
-android-autopilot = "android_autopilot.cli:main"
-aap = "android_autopilot.cli:main"
+android-autopilot = "android_autopilot.entrypoint:main"
+aap = "android_autopilot.entrypoint:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/android_autopilot"]

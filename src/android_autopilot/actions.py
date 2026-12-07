@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import uiautomator2 as u2
+if TYPE_CHECKING:
+    import uiautomator2 as u2
 
 from .device import run_adb
 from .diagnostics import (
@@ -125,7 +126,7 @@ def _adb_tap(serial: str, x: int, y: int, long_press: bool = False) -> None:
     _check_input_result(serial, res)
 
 
-def _read_selector_center(sel: Any) -> Optional[tuple[int, int]]:
+def _read_selector_rect(sel: Any) -> Optional[tuple[int, int, int, int]]:
     try:
         info = sel.info
     except Exception:
@@ -135,7 +136,16 @@ def _read_selector_center(sel: Any) -> Optional[tuple[int, int]]:
     b = info.get("bounds")
     if not isinstance(b, dict):
         return None
-    return (b.get("left", 0) + b.get("right", 0)) // 2, (b.get("top", 0) + b.get("bottom", 0)) // 2
+    return (
+        int(b.get("left", 0)),
+        int(b.get("top", 0)),
+        int(b.get("right", 0)),
+        int(b.get("bottom", 0)),
+    )
+
+
+def _rect_center(r: tuple[int, int, int, int]) -> tuple[int, int]:
+    return (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
 
 
 def _wait_bounds_stable(
@@ -143,28 +153,56 @@ def _wait_bounds_stable(
     poll_interval: float = 0.08,
     max_wait: float = 1.5,
     tolerance_px: int = 2,
+    min_dim_px: int = 12,
+    screen_size: Optional[tuple[int, int]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.perf_counter,
 ) -> tuple[int, int]:
-    """Wait until a selector's center stabilizes within `tolerance_px`.
+    """Wait until a selector's full rect (position + size) is non-collapsed,
+    within the visible screen viewport, and stabilizes within `tolerance_px`.
 
-    Fast devices exit immediately on the first poll (~80 ms); laggy devices with
-    stuttering animations keep polling up to `max_wait` until bounds settle.
+    - Rejects degenerate/collapsed slivers (<12px width or height) reported by
+      OEM zoom-in animations (e.g. HyperOS 4px pre-zoom frame).
+    - Rejects off-screen rects (center outside `[0..sw, 0..sh)`) reported during
+      slide-in activity transitions (e.g. `left=3878` on a 3200px-wide display).
+    - Fast devices on settled UI exit on the 1st poll (~80ms); laggy or
+      animating screens keep polling up to `max_wait`.
     """
     deadline = clock_fn() + max(poll_interval, max_wait)
-    last = _read_selector_center(sel)
+    last = _read_selector_rect(sel)
+    fallback = last
+
+    def _is_usable(r: Optional[tuple[int, int, int, int]]) -> bool:
+        if r is None:
+            return False
+        if (r[2] - r[0]) < min_dim_px or (r[3] - r[1]) < min_dim_px:
+            return False
+        if screen_size is not None:
+            sw, sh = screen_size
+            cx, cy = _rect_center(r)
+            if sw > 0 and sh > 0 and not (0 <= cx < sw and 0 <= cy < sh):
+                return False
+        return True
+
+    if not _is_usable(last):
+        last = None
 
     while clock_fn() < deadline:
         sleep_fn(poll_interval)
-        curr = _read_selector_center(sel)
-        if curr is None:
+        curr = _read_selector_rect(sel)
+        if curr is not None:
+            fallback = curr
+        if not _is_usable(curr):
+            last = None
             continue
-        if last is not None and abs(curr[0] - last[0]) <= tolerance_px and abs(curr[1] - last[1]) <= tolerance_px:
-            return curr
+        if last is not None and all(abs(curr[i] - last[i]) <= tolerance_px for i in range(4)):
+            return _rect_center(curr)
         last = curr
 
     if last is not None:
-        return last
+        return _rect_center(last)
+    if fallback is not None:
+        return _rect_center(fallback)
     return (0, 0)
 
 
@@ -268,9 +306,13 @@ def perform_click(
             f"(text={text!r}, id={resource_id!r}, desc={desc!r}, contains={contains})"
         )
 
-    # Dynamic bounds-stability guard: exits on 1st poll on fast devices (~80ms),
-    # waits up to 1.5s * timeout_scale on laggy devices with stuttering transitions.
-    cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5 * scale)
+    # Dynamic bounds-stability guard: rejects collapsed zoom slivers and off-screen
+    # slide-in rects; exits on 1st poll on settled UI (~80ms), waits up to 1.5s * scale.
+    try:
+        win_size: Optional[tuple[int, int]] = d.window_size()
+    except Exception:
+        win_size = None
+    cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5 * scale, screen_size=win_size)
 
     if cx > 0 or cy > 0:
         _adb_tap(serial, cx, cy, long_press=long_press)
@@ -394,7 +436,13 @@ def scroll_to_element(
     for attempt in range(max_swipes + 1):
         if sel.exists:
             if click_found:
-                cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5 * scale, sleep_fn=sleep_fn)
+                try:
+                    win_size: Optional[tuple[int, int]] = d.window_size()
+                except Exception:
+                    win_size = None
+                cx, cy = _wait_bounds_stable(
+                    sel, poll_interval=0.08, max_wait=1.5 * scale, screen_size=win_size, sleep_fn=sleep_fn
+                )
                 if serial and (cx > 0 or cy > 0):
                     _adb_tap(serial, cx, cy)
                 else:

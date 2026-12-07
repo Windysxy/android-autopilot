@@ -53,6 +53,28 @@ def test_wait_bounds_stable_fast_device_exits_on_first_poll():
     assert pytest.approx(clock.now, abs=1e-6) == 0.08
 
 
+def test_wait_bounds_stable_ignores_collapsed_zoom_sliver():
+    """HyperOS app-open zoom animation reports a 4px-tall collapsed sliver for ~300ms before full layout appears."""
+    clock = _FakeClock()
+    sliver = {"bounds": {"left": 1533, "right": 1676, "top": 770, "bottom": 774}}
+    full = {"bounds": {"left": 758, "right": 2555, "top": 1745, "bottom": 1794}}
+    sel = _SequenceSelector([sliver, sliver, sliver, full, full])
+    cx, cy = _wait_bounds_stable(sel, poll_interval=0.08, max_wait=1.5, sleep_fn=clock.sleep, clock_fn=clock)
+    assert (cx, cy) == ((758 + 2555) // 2, (1745 + 1794) // 2)
+
+
+def test_wait_bounds_stable_ignores_offscreen_slide_in():
+    """Activity slide-in transitions report full-size rects shifted off-screen (e.g. left=3878 on 3200px screen)."""
+    clock = _FakeClock()
+    offscreen = {"bounds": {"left": 3878, "right": 5868, "top": 256, "bottom": 305}}
+    onscreen = {"bounds": {"left": 678, "right": 2668, "top": 256, "bottom": 305}}
+    sel = _SequenceSelector([offscreen, offscreen, offscreen, onscreen, onscreen])
+    cx, cy = _wait_bounds_stable(
+        sel, poll_interval=0.08, max_wait=1.5, screen_size=(3200, 2136), sleep_fn=clock.sleep, clock_fn=clock
+    )
+    assert (cx, cy) == ((678 + 2668) // 2, (256 + 305) // 2)
+
+
 def test_wait_bounds_stable_laggy_stuttering_animation_waits_past_320ms():
     clock = _FakeClock()
     # Shifts 6 times (480ms+), then settles at (800, 420) — old 4-iter cap would miss this!
@@ -65,6 +87,7 @@ def test_wait_bounds_stable_laggy_stuttering_animation_waits_past_320ms():
             _bounds(620, 340),
             _bounds(740, 390),
             _bounds(800, 420),
+            _bounds(801, 420),
             _bounds(801, 420),
         ]
     )
@@ -79,6 +102,7 @@ def test_wait_bounds_stable_recovers_from_transient_info_error():
         [
             _bounds(300, 400),
             RuntimeError("view detached during animation"),
+            _bounds(320, 410),
             _bounds(320, 410),
             _bounds(320, 410),
         ]
