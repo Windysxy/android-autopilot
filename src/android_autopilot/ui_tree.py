@@ -187,22 +187,35 @@ def _grid_cells(bounds: list[int], sw: int, sh: int, grid_n: int = 16) -> set[tu
     return {(gx, gy) for gx in range(gx1, gx2 + 1) for gy in range(gy1, gy2 + 1)}
 
 
-def _is_likely_opaque_occluder(
+def _effective_opaque_rect(
     top_child: ET.Element,
     earlier: ET.Element,
+    top_bounds: list[int],
     ref_w: int,
     ref_h: int,
-) -> bool:
-    """Distinguish a genuinely opaque full-screen stacked Fragment/modal from a
-    transparent match_parent overlay wrapper (e.g. CoordinatorLayout holding only a FAB
-    or edge toolbar). Purely geometric/structural — no app-specific heuristics.
+) -> Optional[list[int]]:
+    """Compute the actual geometric rectangle occluded by `top_child` over `earlier`.
+
+    Purely geometric/structural (no app-specific heuristics):
+    - An explicit touch-blocking full-screen root (`clickable=true`) occludes its full bounds.
+    - A non-clickable `match_parent` wrapper (e.g. CoordinatorLayout FAB overlay, empty
+      overlay slot container, or split-pane left wrapper whose real UI only occupies half
+      the screen) can ONLY occlude the bounding region actually occupied by its real
+      content/scrollable/rendering-surface descendants — never empty transparent regions!
     """
+    screen_area = max(1, ref_w * ref_h)
+
     # 1. Explicit touch-blocking root (standard Android pattern on opaque stacked Fragments & modal scrims)
     if top_child.attrib.get("clickable") == "true":
-        return True
+        return top_bounds
 
-    screen_area = max(1, ref_w * ref_h)
+    # 2. Compute effective content bounds from real content / scrollable / rendering descendants
+    #    (deliberately ignoring empty non-interactive layout slots like empty FrameLayouts).
+    eff_x1, eff_y1, eff_x2, eff_y2 = ref_w, ref_h, 0, 0
+    has_large_opaque_child = False
+    real_content_nodes = 0
     content_cells: set[tuple[int, int]] = set()
+
     for desc_node in top_child.iter("node"):
         if desc_node is top_child:
             continue
@@ -211,29 +224,46 @@ def _is_likely_opaque_occluder(
             continue
         area_ratio = ((b[2] - b[0]) * (b[3] - b[1])) / screen_area
         cls = (desc_node.attrib.get("class") or "").lower()
-        # 2. Contains a large scrollable pane or rendering surface covering >= 40% of viewport
-        if area_ratio >= 0.40 and (
+        is_large_pane = area_ratio >= 0.40 and (
             desc_node.attrib.get("scrollable") == "true"
             or any(m in cls for m in HYBRID_VIEW_MARKERS)
-        ):
-            return True
-        # Accumulate viewport coverage of non-wrapper leaf/interactive/labeled descendants
-        is_leaf = len(list(desc_node)) == 0
+        )
         has_label = bool((desc_node.attrib.get("text") or "").strip() or (desc_node.attrib.get("content-desc") or "").strip())
         is_interactive = (
             desc_node.attrib.get("clickable") == "true"
             or desc_node.attrib.get("checkable") == "true"
             or "edittext" in cls
         )
-        if area_ratio < 0.80 and (is_leaf or has_label or is_interactive):
-            content_cells.update(_grid_cells(b, ref_w, ref_h))
+        is_visual_leaf = len(list(desc_node)) == 0 and any(
+            w in cls for w in ("textview", "imageview", "imagebutton", "button", "switch", "checkbox", "radiobutton")
+        )
+        if is_large_pane or has_label or is_interactive or is_visual_leaf:
+            real_content_nodes += 1
+            eff_x1 = min(eff_x1, b[0])
+            eff_y1 = min(eff_y1, b[1])
+            eff_x2 = max(eff_x2, b[2])
+            eff_y2 = max(eff_y2, b[3])
+            if is_large_pane:
+                has_large_opaque_child = True
+            if area_ratio < 0.80:
+                content_cells.update(_grid_cells(b, ref_w, ref_h))
 
-    # 3. Distributed content covering >= 30% of viewport indicates a full page, not a sparse HUD/FAB overlay
-    if len(content_cells) / 256.0 >= 0.30:
-        return True
+    if real_content_nodes == 0 or eff_x2 <= eff_x1 or eff_y2 <= eff_y1:
+        return None
 
-    # 4. If earlier sibling has no active enabled interactive nodes outside top_child's occupied cells,
-    #    earlier is effectively replaced/disabled (e.g. hidden/disabled Fragment behind active screen).
+    eff_rect = [eff_x1, eff_y1, eff_x2, eff_y2]
+    eff_area = max(1, (eff_x2 - eff_x1) * (eff_y2 - eff_y1))
+    # Only a genuinely substantial pane (>=40% of screen area, e.g. full-screen Fragment or
+    # large split-screen pane) can act as an opaque occluder — a small corner FAB never does.
+    if has_large_opaque_child:
+        return eff_rect
+
+    # Distributed real content covering >= 30% of viewport indicates a full opaque page
+    if len(content_cells) / 256.0 >= 0.30 and eff_area / screen_area >= 0.40:
+        return eff_rect
+
+    # If `earlier` has no active enabled interactive nodes outside `top_child`'s occupied cells
+    # (e.g. disabled/hidden Fragment behind an active replacement page), occlude the full wrapper.
     uncovered_active = 0
     for e_node in earlier.iter("node"):
         if e_node.attrib.get("enabled", "true") != "true":
@@ -247,12 +277,31 @@ def _is_likely_opaque_occluder(
         if e_cells and not e_cells.issubset(content_cells):
             uncovered_active += 1
             break
-    return uncovered_active == 0
+    if uncovered_active == 0:
+        return top_bounds
+    return None
+
+
+def _mark_occluded_within(node: ET.Element, opaque_rect: list[int], occluded: set[int]) -> None:
+    """Recursively mark nodes in `node` whose bounds lie inside `opaque_rect` as occluded.
+
+    Using per-node containment (instead of blanket-marking the entire `earlier` wrapper)
+    ensures that a split-pane sibling whose real UI occupies [0,0][2322,2100] NEVER
+    occludes disjoint side-pane UI sitting at [2322,0][3200,2100]!
+    """
+    b = parse_bounds(node.attrib.get("bounds", ""))
+    if b and _rect_contains(opaque_rect, b):
+        for desc_node in node.iter():
+            occluded.add(id(desc_node))
+        return
+    for child in list(node):
+        if child.tag == "node":
+            _mark_occluded_within(child, opaque_rect, occluded)
 
 
 def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, int]]) -> set[int]:
     """Identify nodes inside earlier sibling Fragment/overlay branches completely covered
-    by a later full-screen opaque sibling in XML draw order.
+    by a later opaque sibling's actual content region in XML draw order.
     """
     occluded: set[int] = set()
 
@@ -270,10 +319,29 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
     min_cover_w = ref_w * 0.85
     min_cover_h = ref_h * 0.80
 
+    def _sort_by_draw_order(children: list[ET.Element]) -> list[ET.Element]:
+        """Order siblings bottom-to-top using Android's official `drawing-order` attribute
+        when present and non-uniform (higher drawing-order is drawn ON TOP). Falls back to
+        XML sibling order when `drawing-order` is absent or all equal (e.g. all 0).
+        """
+        orders: list[Optional[int]] = []
+        for c in children:
+            raw = c.attrib.get("drawing-order")
+            try:
+                orders.append(int(raw) if raw is not None and raw != "" else None)
+            except ValueError:
+                orders.append(None)
+        present = [o for o in orders if o is not None]
+        if len(present) == len(children) and len(set(present)) > 1:
+            return [c for _, _, c in sorted(zip(orders, range(len(children)), children), key=lambda t: (t[0], t[1]))]
+        return children
+
     def _walk(parent: ET.Element) -> None:
-        children = [c for c in list(parent) if c.tag == "node"]
+        raw_children = [c for c in list(parent) if c.tag == "node"]
+        children = _sort_by_draw_order(raw_children) if len(raw_children) >= 2 else raw_children
         if len(children) >= 2:
-            # Inside a single Android Window/ViewGroup, later siblings are drawn ON TOP of earlier siblings.
+            # Inside a single Android Window/ViewGroup, later siblings (higher drawing-order)
+            # are drawn ON TOP of earlier siblings.
             for idx in range(len(children) - 1, 0, -1):
                 top_child = children[idx]
                 top_bounds = parse_bounds(top_child.attrib.get("bounds", ""))
@@ -289,9 +357,10 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
                     continue
                 for earlier in children[:idx]:
                     eb = parse_bounds(earlier.attrib.get("bounds", ""))
-                    if eb and _rect_contains(top_bounds, eb) and _is_likely_opaque_occluder(top_child, earlier, ref_w, ref_h):
-                        for desc_node in earlier.iter():
-                            occluded.add(id(desc_node))
+                    if eb and _rect_contains(top_bounds, eb):
+                        opaque_rect = _effective_opaque_rect(top_child, earlier, top_bounds, ref_w, ref_h)
+                        if opaque_rect is not None:
+                            _mark_occluded_within(earlier, opaque_rect, occluded)
         for child in children:
             if id(child) not in occluded:
                 _walk(child)
@@ -314,9 +383,10 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
                 for lower in top_windows[idx + 1 :]:
                     if win_pkg and lower.attrib.get("package", "") == win_pkg:
                         lb = parse_bounds(lower.attrib.get("bounds", ""))
-                        if lb and _rect_contains(win_bounds, lb) and _is_likely_opaque_occluder(win, lower, ref_w, ref_h):
-                            for desc_node in lower.iter():
-                                occluded.add(id(desc_node))
+                        if lb and _rect_contains(win_bounds, lb):
+                            opaque_rect = _effective_opaque_rect(win, lower, win_bounds, ref_w, ref_h)
+                            if opaque_rect is not None:
+                                _mark_occluded_within(lower, opaque_rect, occluded)
         _walk(win)
 
     return occluded

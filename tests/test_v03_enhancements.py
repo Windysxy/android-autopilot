@@ -571,3 +571,85 @@ def test_generalization_multi_edittext_ambiguity_and_password_masking(monkeypatc
     res_pwd = perform_type("DEV1", _DevPwd(), content="密码123")
     assert res_pwd["a11y_set_text"] is True
     assert pwd_sel.written == "密码123"
+
+
+def test_generalization_empty_layout_slot_siblings_never_occlude_hud():
+    """Empty FrameLayout/RelativeLayout overlay slot containers (0 text, clickable=false)
+    must NEVER be mistaken for opaque content occluding an active HUD underneath.
+    """
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.example.player" bounds="[0,0][3200,2100]" enabled="true">
+        <node class="android.widget.RelativeLayout" clickable="false" enabled="true" bounds="[0,0][3200,2100]">
+          <node class="android.widget.Button" content-desc="Like" clickable="true" enabled="true" bounds="[3050,1100][3180,1220]" />
+          <node class="android.widget.Button" content-desc="Comments" clickable="true" enabled="true" bounds="[3050,1300][3180,1420]" />
+          <node class="android.widget.TextView" text="@Creator" clickable="true" enabled="true" bounds="[40,1700][400,1800]" />
+        </node>
+        <node class="android.widget.RelativeLayout" clickable="false" enabled="true" bounds="[0,0][3200,2100]">
+          <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][3200,225]" />
+          <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,1072][3200,2100]" />
+          <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[22,1722][2975,2100]" />
+        </node>
+      </node>
+    </hierarchy>"""
+    elems, meta = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(3200, 2136))
+    labels = [e.label for e in elems]
+    assert "Like" in labels and "Comments" in labels and "@Creator" in labels
+    assert meta["occluded_filtered"] == 0
+
+
+def test_generalization_split_pane_match_parent_wrappers_never_occlude_disjoint_pane():
+    """On tablets/foldables, two match_parent sibling wrappers whose real content occupies
+    disjoint left vs right panes must NEVER occlude each other's side pane.
+    """
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.example.split" bounds="[0,0][3200,2100]" enabled="true">
+        <!-- Earlier sibling: right-pane comments drawer inside match_parent wrapper -->
+        <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][3200,2100]">
+          <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[2322,0][3200,2100]">
+            <node class="androidx.recyclerview.widget.RecyclerView" scrollable="true" enabled="true" bounds="[2322,200][3200,2000]">
+              <node class="android.widget.TextView" text="Comment A" clickable="true" enabled="true" bounds="[2360,260][3160,400]" />
+              <node class="android.widget.TextView" text="Expand Replies" clickable="true" enabled="true" bounds="[2360,420][2900,500]" />
+            </node>
+          </node>
+        </node>
+        <!-- Later sibling: left-pane media feed inside match_parent wrapper -->
+        <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][3200,2100]">
+          <node class="androidx.viewpager.widget.ViewPager" scrollable="true" enabled="true" bounds="[0,0][2322,2100]">
+            <node class="android.widget.Button" text="Play" clickable="true" enabled="true" bounds="[1000,900][1300,1100]" />
+          </node>
+        </node>
+      </node>
+    </hierarchy>"""
+    elems, _ = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(3200, 2136))
+    labels = [e.label for e in elems]
+    assert "Comment A" in labels and "Expand Replies" in labels and "Play" in labels
+
+
+def test_generalization_drawing_order_overrides_xml_sibling_order():
+    """When Android exports non-uniform `drawing-order` (e.g. elevation/bringToFront),
+    higher drawing-order is ON TOP even if it appears earlier in XML child order.
+    """
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.example.search" bounds="[0,0][3200,2136]" enabled="true">
+        <!-- Listed FIRST in XML, but drawing-order=3 (ON TOP: active filter sheet [0,279][3200,1332]) -->
+        <node class="android.widget.FrameLayout" drawing-order="3" clickable="false" enabled="true" bounds="[0,0][3200,2136]">
+          <node class="android.widget.ScrollView" scrollable="true" enabled="true" bounds="[0,279][3200,1332]">
+            <node class="android.view.View" content-desc="Most Liked" clickable="true" enabled="true" bounds="[1600,360][2380,440]" />
+            <node class="android.view.View" content-desc="Apply Filters" clickable="true" enabled="true" bounds="[1600,1200][3160,1300]" />
+          </node>
+        </node>
+        <!-- Listed SECOND in XML, but drawing-order=2 (UNDERNEATH: search header + covered cards) -->
+        <node class="android.widget.FrameLayout" drawing-order="2" clickable="false" enabled="true" bounds="[0,0][3200,2136]">
+          <node class="android.widget.EditText" text="Search Box" clickable="true" enabled="true" bounds="[100,80][2800,200]" />
+          <node class="androidx.recyclerview.widget.RecyclerView" scrollable="true" enabled="true" bounds="[0,280][3200,2136]">
+            <node class="android.widget.TextView" text="Covered Card" clickable="true" enabled="true" bounds="[100,400][800,1000]" />
+          </node>
+        </node>
+      </node>
+    </hierarchy>"""
+    elems, _ = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(3200, 2136))
+    labels = [e.label for e in elems]
+    assert "Most Liked" in labels
+    assert "Apply Filters" in labels
+    assert "Search Box" in labels
+    assert "Covered Card" not in labels
