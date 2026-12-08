@@ -351,3 +351,97 @@ def test_v031_single_anonymous_splash_triggers_partial_opaque():
     }
     warn = detect_partial_opaque_ui(q)
     assert warn is not None and warn["code"] == "partial_opaque_ui"
+
+
+def test_v032_popup_window_not_occluded_by_underlying_activity_window():
+    """Top-level <hierarchy> children are Android Windows in TOP-TO-BOTTOM z-order;
+    a PopupWindow preceding the full-screen Activity window MUST NOT be occluded.
+    """
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="tv.danmaku.bili" bounds="[0,274][2525,2100]" enabled="true">
+        <node class="android.widget.LinearLayout" package="tv.danmaku.bili" clickable="true" enabled="true" bounds="[100,400][500,500]">
+          <node class="android.widget.TextView" package="tv.danmaku.bili" text="播放多" enabled="true" bounds="[120,420][480,480]" />
+        </node>
+      </node>
+      <node class="android.widget.FrameLayout" package="tv.danmaku.bili" bounds="[0,0][3200,2136]" enabled="true">
+        <node class="android.widget.TextView" package="tv.danmaku.bili" text="搜索结果" clickable="true" enabled="true" bounds="[100,600][800,700]" />
+      </node>
+    </hierarchy>"""
+    elems, meta = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(3200, 2136))
+    labels = [e.label for e in elems]
+    assert "播放多" in labels
+    assert meta["occluded_filtered"] == 0
+
+
+def test_v032_chromium_compositor_view_holder_triggers_partial_opaque():
+    """Chromium browsers (Edge/Chrome) render web pages in compositor_view_holder + Web 视图."""
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.microsoft.emmx" bounds="[0,0][3200,2136]" enabled="true">
+        <node class="android.widget.FrameLayout" resource-id="com.microsoft.emmx:id/compositor_view_holder" bounds="[0,70][3200,2136]" enabled="true">
+          <node class="android.widget.FrameLayout" bounds="[0,70][3200,2136]" enabled="true">
+            <node class="android.view.SurfaceView" bounds="[0,70][3200,2136]" enabled="true" />
+          </node>
+          <node class="android.widget.FrameLayout" content-desc="Web 视图" bounds="[0,70][3200,2136]" enabled="true" />
+        </node>
+        <node class="android.widget.EditText" resource-id="com.microsoft.emmx:id/url_bar" text="github.com" clickable="true" enabled="true" bounds="[400,150][2600,260]" />
+      </node>
+    </hierarchy>"""
+    elems, _ = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(3200, 2136))
+    q = compute_tree_quality(xml, elems, screen_size=(3200, 2136))
+    assert q["empty_hybrid_container"] is True
+    warn = detect_partial_opaque_ui(q)
+    assert warn is not None and warn["code"] == "partial_opaque_ui"
+
+
+def test_v032_a11y_set_text_falls_back_to_unfocused_edittext():
+    class _MissingSel:
+        exists = False
+
+    class _EditSel:
+        exists = True
+
+        def __init__(self):
+            self._text = ""
+
+        def set_text(self, val: str):
+            self._text = val
+
+        @property
+        def info(self):
+            return {"text": self._text, "focused": False, "clickable": True}
+
+    edit_sel = _EditSel()
+
+    class _Dev:
+        def __call__(self, **kwargs):
+            if kwargs == {"classNameMatches": ".*EditText.*"}:
+                return edit_sel
+            return _MissingSel()
+
+        def send_keys(self, *args, **kwargs):
+            raise AssertionError("Should use EditText set_text fallback without AdbKeyboard!")
+
+    res = perform_type("DEV1", _Dev(), content="深色模式")
+    assert res["ok"] is True
+    assert res["a11y_set_text"] is True
+    assert edit_sel._text == "深色模式"
+
+
+def test_v032_adb_keyboard_install_restricted_returns_actionable_hint(monkeypatch):
+    import pytest
+
+    class _MissingSel:
+        exists = False
+
+    class _Dev:
+        def __call__(self, **kwargs):
+            return _MissingSel()
+
+        def send_keys(self, *args, **kwargs):
+            raise RuntimeError("INSTALL_FAILED_USER_RESTRICTED: Install canceled by user")
+
+    monkeypatch.setattr("android_autopilot.actions.record_original_ime", lambda *_: "com.xiaomi.type/.MiIME")
+    monkeypatch.setattr("android_autopilot.actions.restore_original_ime", lambda *_: True)
+
+    with pytest.raises(RuntimeError, match="adb_keyboard_install_blocked"):
+        perform_type("DEV1", _Dev(), content="中文测试")

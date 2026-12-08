@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "android-autopilot"
-version = "0.3.1"
+version = "0.3.2"
 description = "Fast, semantic-first Android UI automation & debugging CLI + Agent Skills designed for AI coding agents."
 readme = "README.md"
 license = "MIT"

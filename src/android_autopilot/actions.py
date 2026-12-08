@@ -666,7 +666,13 @@ def perform_type(
             if (resource_id is not None or text is not None or label is not None)
             else None
         )
-        for cand in [target_sel, d(focused=True)]:
+        candidates = [
+            target_sel,
+            d(focused=True, classNameMatches=".*EditText.*"),
+            d(focused=True),
+            d(classNameMatches=".*EditText.*"),
+        ]
+        for cand in candidates:
             if cand is None:
                 continue
             try:
@@ -688,6 +694,14 @@ def perform_type(
             if clear:
                 d.clear_text()
             d.send_keys(content, clear=False)
+        except Exception as exc:
+            if "INSTALL_FAILED_USER_RESTRICTED" in str(exc):
+                raise RuntimeError(
+                    "[adb_keyboard_install_blocked] Device blocked silent AdbKeyboard.apk installation for Unicode input. "
+                    "Hint: Target the input field explicitly (`aap type \"...\" --id <edit_id>`) to use native Accessibility set_text, "
+                    "or enable 'Install via USB' in Developer options."
+                ) from exc
+            raise
         finally:
             if restore_ime:
                 ime_restored = restore_original_ime(serial)

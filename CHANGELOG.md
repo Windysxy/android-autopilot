@@ -2,6 +2,13 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.3.2] - 2026-12-08
+
+### Fixed (Deep Multi-Step E2E Validation on Bilibili, Microsoft Edge & Dual-Pane Settings)
+- **Top-level `<hierarchy>` Window Z-order occlusion fix**: Direct children of `<hierarchy>` are separate Android Windows in top-to-bottom z-order (e.g. an active `PopupWindow`/`Dialog` precedes the full-screen Activity window underneath), whereas views inside a single Window are drawn bottom-to-top. `_collect_occluded_nodes()` now applies bottom-to-top sibling occlusion strictly *inside* each Window and top-to-bottom full-screen occlusion across same-package Windows — fixing active filter popups (e.g. Bilibili search filter drawer) being falsely culled by the underlying Activity window.
+- **Chromium WebView `partial_opaque_ui` detection**: `compute_tree_quality()` now detects Chromium browser viewports (`compositor_view_holder` and `Web View` / `Web 视图` / `网页视图` containers without labeled DOM children) as `empty_hybrid_container`, so `aap observe` automatically attaches a visual SoM fallback on Microsoft Edge / Chrome pages instead of silently returning only top-toolbar buttons.
+- **Unfocused `EditText` fallback for native Accessibility Unicode input**: `aap type` now falls back to `d(classNameMatches=".*EditText.*").set_text()` before attempting `d.send_keys()` when an active input field has not yet reported `focused=True`, and wraps `INSTALL_FAILED_USER_RESTRICTED` with an actionable `[adb_keyboard_install_blocked]` hint.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed (Cross-App Validation on Xiaomi DeskClock, Settings, Edge, Bilibili & Play Store)

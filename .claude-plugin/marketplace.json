@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "android-autopilot-marketplace",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Official plugin marketplace for Android Autopilot (aap) and Android AI-Friendly Engineering skills.",
   "owner": {
     "name": "Windysxy"
@@ -10,7 +10,7 @@
     {
       "name": "android-autopilot",
       "description": "Semantic-first Android device control (aap) + zero-leakage Debug-only AI-Friendly engineering scaffolding.",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "author": {
         "name": "Windysxy"
       },

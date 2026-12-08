@@ -20,6 +20,16 @@ HYBRID_VIEW_MARKERS = (
     "tbswebview",
 )
 
+HYBRID_ID_MARKERS = (
+    "compositor_view_holder",
+)
+
+HYBRID_DESC_MARKERS = (
+    "web view",
+    "web 视图",
+    "网页视图",
+)
+
 
 @dataclass
 class UiElement:
@@ -188,7 +198,7 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
     def _walk(parent: ET.Element) -> None:
         children = [c for c in list(parent) if c.tag == "node"]
         if len(children) >= 2:
-            # Scan later siblings that act as full-screen covering Fragment/overlay roots
+            # Inside a single Android Window/ViewGroup, later siblings are drawn ON TOP of earlier siblings.
             for idx in range(len(children) - 1, 0, -1):
                 top_child = children[idx]
                 top_bounds = parse_bounds(top_child.attrib.get("bounds", ""))
@@ -202,7 +212,6 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
                 th = top_bounds[3] - top_bounds[1]
                 if tw < min_cover_w or th < min_cover_h:
                     continue
-                # Mark earlier sibling subtrees completely contained under `top_child`
                 for earlier in children[:idx]:
                     eb = parse_bounds(earlier.attrib.get("bounds", ""))
                     if eb and _rect_contains(top_bounds, eb):
@@ -212,7 +221,29 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
             if id(child) not in occluded:
                 _walk(child)
 
-    _walk(root)
+    # IMPORTANT: Direct children of <hierarchy> are separate Android Windows listed in
+    # TOP-TO-BOTTOM z-order (e.g. a PopupWindow/Dialog precedes the full-screen Activity
+    # window underneath). Never let a later Window occlude an earlier PopupWindow!
+    top_windows = [c for c in list(root) if c.tag == "node"]
+    for idx, win in enumerate(top_windows):
+        if id(win) in occluded:
+            continue
+        win_bounds = parse_bounds(win.attrib.get("bounds", ""))
+        if win_bounds and len(list(win)) > 0:
+            ww = win_bounds[2] - win_bounds[0]
+            wh = win_bounds[3] - win_bounds[1]
+            # If an upper window is itself full-screen (e.g. full-screen modal dialog),
+            # it occludes lower windows of the same package behind it.
+            if ww >= min_cover_w and wh >= min_cover_h:
+                win_pkg = win.attrib.get("package", "")
+                for lower in top_windows[idx + 1 :]:
+                    if win_pkg and lower.attrib.get("package", "") == win_pkg:
+                        lb = parse_bounds(lower.attrib.get("bounds", ""))
+                        if lb and _rect_contains(win_bounds, lb):
+                            for desc_node in lower.iter():
+                                occluded.add(id(desc_node))
+        _walk(win)
+
     return occluded
 
 
@@ -242,7 +273,14 @@ def compute_tree_quality(
             screen_area = max(1, sw * sh)
             for n in root.iter("node"):
                 cls = (n.attrib.get("class") or "").lower()
-                if not any(m in cls for m in HYBRID_VIEW_MARKERS):
+                rid = (n.attrib.get("resource-id") or "").lower()
+                desc = (n.attrib.get("content-desc") or "").strip().lower()
+                is_hybrid = (
+                    any(m in cls for m in HYBRID_VIEW_MARKERS)
+                    or any(m in rid for m in HYBRID_ID_MARKERS)
+                    or desc in HYBRID_DESC_MARKERS
+                )
+                if not is_hybrid:
                     continue
                 b = parse_bounds(n.attrib.get("bounds", ""))
                 if not b:
@@ -254,7 +292,9 @@ def compute_tree_quality(
                 for child in n.iter():
                     if child is n:
                         continue
-                    if (child.attrib.get("text") or "").strip() or (child.attrib.get("content-desc") or "").strip():
+                    ct = (child.attrib.get("text") or "").strip()
+                    cd = (child.attrib.get("content-desc") or "").strip()
+                    if ct or (cd and cd.lower() not in HYBRID_DESC_MARKERS):
                         labeled_children += 1
                         if labeled_children > 1:
                             break
