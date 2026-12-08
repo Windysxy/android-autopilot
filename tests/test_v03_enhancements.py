@@ -445,3 +445,129 @@ def test_v032_adb_keyboard_install_restricted_returns_actionable_hint(monkeypatc
 
     with pytest.raises(RuntimeError, match="adb_keyboard_install_blocked"):
         perform_type("DEV1", _Dev(), content="中文测试")
+
+
+def test_generalization_surface_detection_is_language_and_id_agnostic():
+    """Large uncovered SurfaceView/TextureView triggers partial_opaque_ui regardless of
+    app resource-id or system locale (e.g. Japanese placeholder desc, zero Chromium IDs).
+    """
+    xml_ja = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="org.example.browser" bounds="[0,0][1080,2400]" enabled="true">
+        <node class="android.view.TextureView" bounds="[0,180][1080,2400]" enabled="true" />
+        <node class="android.widget.FrameLayout" content-desc="ウェブビュー" bounds="[0,180][1080,2400]" enabled="true" />
+        <node class="android.widget.EditText" text="example.com" clickable="true" enabled="true" bounds="[120,60][960,160]" />
+      </node>
+    </hierarchy>"""
+    elems, _ = parse_hierarchy_with_meta(xml_ja, interactive_only=True, screen_size=(1080, 2400))
+    q = compute_tree_quality(xml_ja, elems, screen_size=(1080, 2400))
+    assert q["empty_hybrid_container"] is True
+    assert q["uncovered_surface_ratio"] >= 0.45
+
+
+def test_generalization_small_video_surface_or_accessible_webview_not_flagged():
+    """A portrait 16:9 video SurfaceView (~25% screen) or an accessible WebView with
+    labeled DOM children MUST NOT trigger false partial_opaque_ui warnings.
+    """
+    xml_portrait_video = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.example.video" bounds="[0,0][1080,2400]" enabled="true">
+        <node class="android.view.SurfaceView" bounds="[0,80][1080,688]" enabled="true" />
+        <node class="android.widget.TextView" text="Video Title" clickable="true" enabled="true" bounds="[40,720][1040,860]" />
+        <node class="android.widget.TextView" text="Comment 1" clickable="true" enabled="true" bounds="[40,900][1040,1400]" />
+      </node>
+    </hierarchy>"""
+    elems_v, _ = parse_hierarchy_with_meta(xml_portrait_video, interactive_only=True, screen_size=(1080, 2400))
+    assert compute_tree_quality(xml_portrait_video, elems_v, screen_size=(1080, 2400))["empty_hybrid_container"] is False
+
+    xml_a11y_wv = """<hierarchy>
+      <node class="android.webkit.WebView" bounds="[0,100][1080,2300]" enabled="true">
+        <node class="android.view.View" text="Heading" clickable="false" enabled="true" bounds="[40,140][1040,260]" />
+        <node class="android.view.View" text="Article Link" clickable="true" enabled="true" bounds="[40,300][1040,420]" />
+      </node>
+    </hierarchy>"""
+    elems_w, _ = parse_hierarchy_with_meta(xml_a11y_wv, interactive_only=True, screen_size=(1080, 2400))
+    assert compute_tree_quality(xml_a11y_wv, elems_w, screen_size=(1080, 2400))["empty_hybrid_container"] is False
+
+
+def test_generalization_transparent_fab_overlay_never_occludes_main_list():
+    """A transparent match_parent FrameLayout holding only a FloatingActionButton MUST NOT
+    occlude the RecyclerView / main content sibling drawn beneath it.
+    """
+    xml = """<hierarchy>
+      <node class="android.widget.FrameLayout" package="com.example.notes" bounds="[0,0][1080,2400]" enabled="true">
+        <node class="androidx.recyclerview.widget.RecyclerView" scrollable="true" enabled="true" bounds="[0,0][1080,2400]">
+          <node class="android.widget.TextView" text="Note 1" clickable="true" enabled="true" bounds="[40,200][1040,380]" />
+          <node class="android.widget.TextView" text="Note 2" clickable="true" enabled="true" bounds="[40,420][1040,600]" />
+          <node class="android.widget.TextView" text="Note 3" clickable="true" enabled="true" bounds="[40,640][1040,820]" />
+        </node>
+        <node class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2400]">
+          <node class="android.widget.ImageButton" content-desc="New Note" clickable="true" enabled="true" bounds="[880,2100][1040,2260]" />
+        </node>
+      </node>
+    </hierarchy>"""
+    elems, meta = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(1080, 2400))
+    labels = [e.label for e in elems]
+    assert "Note 1" in labels and "Note 2" in labels and "Note 3" in labels
+    assert "New Note" in labels
+    assert meta["occluded_filtered"] == 0
+
+
+def test_generalization_multi_edittext_ambiguity_and_password_masking(monkeypatch):
+    """Unfocused multi-EditText forms must not silently guess field #0; password fields
+    returning masked bullets must be recognized as successful without double-typing.
+    """
+    class _MultiEditSel:
+        exists = True
+        count = 2
+
+        def set_text(self, val: str):
+            raise AssertionError("Must not blindly write into EditText #0 when multiple unfocused EditTexts exist!")
+
+    class _MissingSel:
+        exists = False
+        count = 0
+
+    sent = []
+
+    class _DevMulti:
+        def __call__(self, **kwargs):
+            if kwargs == {"classNameMatches": ".*EditText.*"}:
+                return _MultiEditSel()
+            return _MissingSel()
+
+        def send_keys(self, text, clear=False):
+            sent.append(text)
+
+    monkeypatch.setattr("android_autopilot.actions.record_original_ime", lambda *_: "orig/.IME")
+    res = perform_type("DEV1", _DevMulti(), content="中文表单")
+    assert res["a11y_set_text"] is False
+    assert sent == ["中文表单"]
+
+    # Password field returning masked bullets should succeed via a11y_set_text without calling send_keys
+    class _PwdSel:
+        exists = True
+        count = 1
+
+        def __init__(self):
+            self.written = ""
+
+        def set_text(self, val: str):
+            self.written = val
+
+        @property
+        def info(self):
+            return {"text": "•" * len(self.written), "password": True, "focused": True}
+
+    pwd_sel = _PwdSel()
+
+    class _DevPwd:
+        def __call__(self, **kwargs):
+            if kwargs.get("focused") is True:
+                return pwd_sel
+            return _MissingSel()
+
+        def send_keys(self, *args, **kwargs):
+            raise AssertionError("Password field already accepted set_text; must not double-type!")
+
+    res_pwd = perform_type("DEV1", _DevPwd(), content="密码123")
+    assert res_pwd["a11y_set_text"] is True
+    assert pwd_sel.written == "密码123"

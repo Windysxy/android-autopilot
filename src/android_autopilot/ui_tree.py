@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
+# Standard Android SDK / cross-platform rendering-surface & hybrid engine classes.
+# Purely framework-class based (no app-specific resource-ids or localized strings).
 HYBRID_VIEW_MARKERS = (
     "webview",
     "flutterview",
@@ -18,16 +20,9 @@ HYBRID_VIEW_MARKERS = (
     "geckoview",
     "ucwebview",
     "tbswebview",
-)
-
-HYBRID_ID_MARKERS = (
-    "compositor_view_holder",
-)
-
-HYBRID_DESC_MARKERS = (
-    "web view",
-    "web 视图",
-    "网页视图",
+    "surfaceview",
+    "textureview",
+    "glsurfaceview",
 )
 
 
@@ -175,9 +170,89 @@ def _is_offscreen(bounds: list[int], screen_size: tuple[int, int]) -> bool:
     return not (0 <= cx < sw and 0 <= cy < sh)
 
 
+def _grid_cells(bounds: list[int], sw: int, sh: int, grid_n: int = 16) -> set[tuple[int, int]]:
+    """Map a pixel rectangle onto a coarse grid_n x grid_n viewport occupancy grid."""
+    if sw <= 0 or sh <= 0:
+        return set()
+    x1 = max(0, min(sw, bounds[0]))
+    y1 = max(0, min(sh, bounds[1]))
+    x2 = max(0, min(sw, bounds[2]))
+    y2 = max(0, min(sh, bounds[3]))
+    if x2 <= x1 or y2 <= y1:
+        return set()
+    gx1 = max(0, min(grid_n - 1, int(x1 * grid_n / sw)))
+    gy1 = max(0, min(grid_n - 1, int(y1 * grid_n / sh)))
+    gx2 = max(0, min(grid_n - 1, int((x2 - 1) * grid_n / sw)))
+    gy2 = max(0, min(grid_n - 1, int((y2 - 1) * grid_n / sh)))
+    return {(gx, gy) for gx in range(gx1, gx2 + 1) for gy in range(gy1, gy2 + 1)}
+
+
+def _is_likely_opaque_occluder(
+    top_child: ET.Element,
+    earlier: ET.Element,
+    ref_w: int,
+    ref_h: int,
+) -> bool:
+    """Distinguish a genuinely opaque full-screen stacked Fragment/modal from a
+    transparent match_parent overlay wrapper (e.g. CoordinatorLayout holding only a FAB
+    or edge toolbar). Purely geometric/structural — no app-specific heuristics.
+    """
+    # 1. Explicit touch-blocking root (standard Android pattern on opaque stacked Fragments & modal scrims)
+    if top_child.attrib.get("clickable") == "true":
+        return True
+
+    screen_area = max(1, ref_w * ref_h)
+    content_cells: set[tuple[int, int]] = set()
+    for desc_node in top_child.iter("node"):
+        if desc_node is top_child:
+            continue
+        b = parse_bounds(desc_node.attrib.get("bounds", ""))
+        if not b:
+            continue
+        area_ratio = ((b[2] - b[0]) * (b[3] - b[1])) / screen_area
+        cls = (desc_node.attrib.get("class") or "").lower()
+        # 2. Contains a large scrollable pane or rendering surface covering >= 40% of viewport
+        if area_ratio >= 0.40 and (
+            desc_node.attrib.get("scrollable") == "true"
+            or any(m in cls for m in HYBRID_VIEW_MARKERS)
+        ):
+            return True
+        # Accumulate viewport coverage of non-wrapper leaf/interactive/labeled descendants
+        is_leaf = len(list(desc_node)) == 0
+        has_label = bool((desc_node.attrib.get("text") or "").strip() or (desc_node.attrib.get("content-desc") or "").strip())
+        is_interactive = (
+            desc_node.attrib.get("clickable") == "true"
+            or desc_node.attrib.get("checkable") == "true"
+            or "edittext" in cls
+        )
+        if area_ratio < 0.80 and (is_leaf or has_label or is_interactive):
+            content_cells.update(_grid_cells(b, ref_w, ref_h))
+
+    # 3. Distributed content covering >= 30% of viewport indicates a full page, not a sparse HUD/FAB overlay
+    if len(content_cells) / 256.0 >= 0.30:
+        return True
+
+    # 4. If earlier sibling has no active enabled interactive nodes outside top_child's occupied cells,
+    #    earlier is effectively replaced/disabled (e.g. hidden/disabled Fragment behind active screen).
+    uncovered_active = 0
+    for e_node in earlier.iter("node"):
+        if e_node.attrib.get("enabled", "true") != "true":
+            continue
+        if e_node.attrib.get("clickable") != "true" and e_node.attrib.get("checkable") != "true":
+            continue
+        eb = parse_bounds(e_node.attrib.get("bounds", ""))
+        if not eb:
+            continue
+        e_cells = _grid_cells(eb, ref_w, ref_h)
+        if e_cells and not e_cells.issubset(content_cells):
+            uncovered_active += 1
+            break
+    return uncovered_active == 0
+
+
 def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, int]]) -> set[int]:
     """Identify nodes inside earlier sibling Fragment/overlay branches completely covered
-    by a later full-screen sibling in XML draw order.
+    by a later full-screen opaque sibling in XML draw order.
     """
     occluded: set[int] = set()
 
@@ -214,7 +289,7 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
                     continue
                 for earlier in children[:idx]:
                     eb = parse_bounds(earlier.attrib.get("bounds", ""))
-                    if eb and _rect_contains(top_bounds, eb):
+                    if eb and _rect_contains(top_bounds, eb) and _is_likely_opaque_occluder(top_child, earlier, ref_w, ref_h):
                         for desc_node in earlier.iter():
                             occluded.add(id(desc_node))
         for child in children:
@@ -239,7 +314,7 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
                 for lower in top_windows[idx + 1 :]:
                     if win_pkg and lower.attrib.get("package", "") == win_pkg:
                         lb = parse_bounds(lower.attrib.get("bounds", ""))
-                        if lb and _rect_contains(win_bounds, lb):
+                        if lb and _rect_contains(win_bounds, lb) and _is_likely_opaque_occluder(win, lower, ref_w, ref_h):
                             for desc_node in lower.iter():
                                 occluded.add(id(desc_node))
         _walk(win)
@@ -260,6 +335,7 @@ def compute_tree_quality(
     ratio = round(len(anonymous_clickable) / len(clickable), 3) if clickable else 0.0
 
     empty_hybrid = False
+    uncovered_surface_ratio = 0.0
     if xml_content and xml_content.strip():
         try:
             root = ET.fromstring(xml_content)
@@ -271,34 +347,56 @@ def compute_tree_quality(
                         sw = max(sw, b[2])
                         sh = max(sh, b[3])
             screen_area = max(1, sw * sh)
+            occluded_ids = _collect_occluded_nodes(root, (sw, sh))
+
+            # Build a 16x16 viewport grid of genuine semantic coverage (visible, non-occluded
+            # labeled nodes, excluding giant >=45%-screen leaf placeholder containers whose single
+            # generic label cannot semantically describe a full viewport — language-agnostic!).
+            semantic_cells: set[tuple[int, int]] = set()
+            surface_nodes: list[tuple[ET.Element, list[int]]] = []
             for n in root.iter("node"):
-                cls = (n.attrib.get("class") or "").lower()
-                rid = (n.attrib.get("resource-id") or "").lower()
-                desc = (n.attrib.get("content-desc") or "").strip().lower()
-                is_hybrid = (
-                    any(m in cls for m in HYBRID_VIEW_MARKERS)
-                    or any(m in rid for m in HYBRID_ID_MARKERS)
-                    or desc in HYBRID_DESC_MARKERS
-                )
-                if not is_hybrid:
+                if id(n) in occluded_ids:
                     continue
                 b = parse_bounds(n.attrib.get("bounds", ""))
                 if not b:
                     continue
-                area = (b[2] - b[0]) * (b[3] - b[1])
-                if area / screen_area < 0.40:
+                area_ratio = ((b[2] - b[0]) * (b[3] - b[1])) / screen_area
+                cls = (n.attrib.get("class") or "").lower()
+                if area_ratio >= 0.45 and any(m in cls for m in HYBRID_VIEW_MARKERS):
+                    surface_nodes.append((n, b))
                     continue
+
+                has_label = bool((n.attrib.get("text") or "").strip() or (n.attrib.get("content-desc") or "").strip())
+                is_leaf = len(list(n)) == 0
+                if has_label and not (is_leaf and area_ratio >= 0.45):
+                    semantic_cells.update(_grid_cells(b, sw, sh))
+
+            for surf_node, sb in surface_nodes:
+                # If the hybrid container itself exposes real labeled children (e.g. accessible WebView DOM),
+                # skip — it is not opaque.
                 labeled_children = 0
-                for child in n.iter():
-                    if child is n:
+                for child in surf_node.iter("node"):
+                    if child is surf_node:
                         continue
-                    ct = (child.attrib.get("text") or "").strip()
-                    cd = (child.attrib.get("content-desc") or "").strip()
-                    if ct or (cd and cd.lower() not in HYBRID_DESC_MARKERS):
+                    cb = parse_bounds(child.attrib.get("bounds", ""))
+                    c_ratio = (((cb[2] - cb[0]) * (cb[3] - cb[1])) / screen_area) if cb else 0.0
+                    c_leaf = len(list(child)) == 0
+                    if ((child.attrib.get("text") or "").strip() or (child.attrib.get("content-desc") or "").strip()) and not (
+                        c_leaf and c_ratio >= 0.45
+                    ):
                         labeled_children += 1
                         if labeled_children > 1:
                             break
-                if labeled_children <= 1:
+                if labeled_children > 1:
+                    continue
+
+                # Measure how much of this rendering surface is actually uncovered by real semantic UI.
+                surf_cells = _grid_cells(sb, sw, sh)
+                uncovered = surf_cells - semantic_cells
+                cur_ratio = round(len(uncovered) / 256.0, 3)
+                if cur_ratio > uncovered_surface_ratio:
+                    uncovered_surface_ratio = cur_ratio
+                if cur_ratio >= 0.45:
                     empty_hybrid = True
                     break
         except ET.ParseError:
@@ -310,6 +408,7 @@ def compute_tree_quality(
         "anonymous_clickable_count": len(anonymous_clickable),
         "anonymous_clickable_ratio": ratio,
         "empty_hybrid_container": empty_hybrid,
+        "uncovered_surface_ratio": uncovered_surface_ratio,
     }
 
 

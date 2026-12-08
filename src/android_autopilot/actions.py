@@ -661,17 +661,27 @@ def perform_type(
     if not used_ascii_fast_path and not use_ime:
         # Fast path 2: native Accessibility ACTION_SET_TEXT (supports Chinese/Unicode,
         # never installs AdbKeyboard.apk, and never switches the user's system IME!)
+        explicitly_targeted = any(v is not None for v in (index, resource_id, text, label))
         target_sel = (
             _build_selector(d, text=text or label, resource_id=resource_id)
             if (resource_id is not None or text is not None or label is not None)
             else None
         )
-        candidates = [
+        candidates: list[Any] = [
             target_sel,
             d(focused=True, classNameMatches=".*EditText.*"),
             d(focused=True),
-            d(classNameMatches=".*EditText.*"),
         ]
+        # Only fall back to an unfocused EditText when it is unambiguous (single EditText on screen)
+        # or when the caller explicitly clicked a target field right above — never guess field #0 on multi-input forms!
+        any_edit = d(classNameMatches=".*EditText.*")
+        try:
+            edit_count = getattr(any_edit, "count", None)
+            if explicitly_targeted or edit_count == 1 or (edit_count is None and getattr(any_edit, "exists", False)):
+                candidates.append(any_edit)
+        except Exception:
+            pass
+
         for cand in candidates:
             if cand is None:
                 continue
@@ -682,9 +692,12 @@ def perform_type(
                     cand.set_text("")
                 cand.set_text(content)
                 info = _read_selector_info(cand)
-                if info is not None and content in (info.get("text") or ""):
-                    used_a11y_set_text = True
-                    break
+                if info is not None:
+                    actual_text = info.get("text") or ""
+                    is_password = bool(info.get("password"))
+                    if content in actual_text or (is_password and len(actual_text) >= len(content)):
+                        used_a11y_set_text = True
+                        break
             except Exception:
                 continue
 
