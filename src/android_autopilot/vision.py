@@ -8,7 +8,7 @@ from typing import Any, Optional
 import uiautomator2 as u2
 from PIL import Image, ImageDraw, ImageFont
 
-from .actions import dump_ui_tree
+from .actions import dump_ui_tree_detailed
 from .diagnostics import is_solid_black_image
 from .ui_tree import UiElement
 
@@ -36,7 +36,13 @@ def _load_font(size: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def _annotate_som(img: Image.Image, elements: list[UiElement], scale_x: float, scale_y: float) -> Image.Image:
+def _annotate_som(
+    img: Image.Image,
+    elements: list[UiElement],
+    scale_x: float,
+    scale_y: float,
+    include_disabled: bool = False,
+) -> Image.Image:
     annotated = img.convert("RGB")
     draw = ImageDraw.Draw(annotated)
     font_size = max(14, min(22, int(annotated.width / 55)))
@@ -44,6 +50,8 @@ def _annotate_som(img: Image.Image, elements: list[UiElement], scale_x: float, s
 
     for elem in elements:
         if not (elem.clickable or elem.editable or elem.checkable or elem.long_clickable):
+            continue
+        if not include_disabled and not elem.enabled:
             continue
         x1 = int(elem.bounds[0] * scale_x)
         y1 = int(elem.bounds[1] * scale_y)
@@ -77,6 +85,10 @@ def capture_snapshot(
     max_width: int = 1080,
     quality: int = 80,
     som: bool = False,
+    include_occluded: bool = False,
+    include_disabled: bool = False,
+    precomputed_elements: Optional[list[UiElement]] = None,
+    precomputed_warnings: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     img = d.screenshot()
@@ -104,9 +116,21 @@ def capture_snapshot(
             }
         )
     if som:
-        elements, tree_warnings = dump_ui_tree(serial, d, interactive_only=False, max_elements=150)
-        warnings.extend(tree_warnings)
-        img = _annotate_som(img, elements, scale_x=scale_x, scale_y=scale_y)
+        if precomputed_elements is not None:
+            elements = precomputed_elements
+            if precomputed_warnings:
+                warnings.extend(precomputed_warnings)
+        else:
+            tree_res = dump_ui_tree_detailed(
+                serial,
+                d,
+                interactive_only=False,
+                max_elements=150,
+                include_occluded=include_occluded,
+            )
+            elements = tree_res["elements"]
+            warnings.extend(tree_res["warnings"])
+        img = _annotate_som(img, elements, scale_x=scale_x, scale_y=scale_y, include_disabled=include_disabled)
 
     if output_path:
         dest = Path(output_path).expanduser().resolve()
@@ -131,5 +155,72 @@ def capture_snapshot(
         "elements_count": len(elements),
         "elements": elements,
         "warnings": warnings,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def observe_screen(
+    serial: str,
+    d: u2.Device,
+    interactive_only: bool = True,
+    max_elements: int = 150,
+    output_path: Optional[str] = None,
+    max_width: int = 1080,
+    quality: int = 75,
+    som: bool = True,
+    force_snap: bool = False,
+    include_occluded: bool = False,
+    timeout_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Adaptive observation: returns lightweight semantic tree only when UI semantics are
+    clean, and automatically attaches a downscaled JPEG/SoM screenshot when a semantic
+    blind spot (`opaque_ui_surface`, `partial_opaque_ui`, or empty tree) is detected.
+    """
+    t0 = time.perf_counter()
+    tree_res = dump_ui_tree_detailed(
+        serial,
+        d,
+        interactive_only=interactive_only,
+        max_elements=max_elements,
+        timeout_scale=timeout_scale,
+        include_occluded=include_occluded,
+    )
+    elements: list[UiElement] = tree_res["elements"]
+    warnings: list[dict[str, str]] = list(tree_res["warnings"])
+    warning_codes = {w.get("code") for w in warnings}
+    needs_visual = force_snap or len(elements) == 0 or bool(warning_codes & {"opaque_ui_surface", "partial_opaque_ui"})
+
+    snapshot_info: Optional[dict[str, Any]] = None
+    if needs_visual:
+        snap = capture_snapshot(
+            serial,
+            d,
+            output_path=output_path,
+            max_width=max_width,
+            quality=quality,
+            som=som and len(elements) > 0,
+            include_occluded=include_occluded,
+            precomputed_elements=elements,
+            precomputed_warnings=[],
+        )
+        for w in snap.get("warnings", []):
+            if w.get("code") not in warning_codes:
+                warnings.append(w)
+        snapshot_info = {
+            "path": snap["path"],
+            "output_size": snap["output_size"],
+            "som": snap["som"],
+        }
+
+    return {
+        "ok": True,
+        "serial": serial,
+        "mode": "tree+snap" if needs_visual else "tree",
+        "count": len(elements),
+        "elements": elements,
+        "warnings": warnings,
+        "meta": tree_res["meta"],
+        "quality": tree_res["quality"],
+        "snapshot": snapshot_info,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }

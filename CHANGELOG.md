@@ -2,6 +2,18 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.3.0] - 2026-12-08
+
+### Added (P0 / P1 / P2 Real-World One UI & Commercial App Hardening)
+- **P0-1 Label fidelity & universal `--label`**: `ui_tree.py` preserves `text` vs `content-desc` provenance during clickable-container label roll-up (`desc`-only children now emit `desc="..."` instead of masquerading as `text="..."`); added `--label` (`-l`) across `click`, `type`, `scroll-to`, `wait`, and `swipe` to match either `text` or `content-desc`.
+- **P0-2 Clickable-first matching & disambiguation**: `perform_click` and `scroll-to --click` prioritize `clickable=True` nodes (and resolve clickable ancestors via XML so non-clickable section headers never steal taps from identically-named menu items); added `--clickable` and `--instance N`.
+- **P0-3 Targeted `swipe` & scoped `scroll-to`**: `aap swipe` now supports `--id`, `--index`, `--desc`, `--label` (swiping inside a specific date-wheel column or carousel bounds) as well as `--from x1,y1 --to x2,y2 --duration-ms`; `aap scroll-to` adds `--container-id` and `--container-index`.
+- **P0-4 Off-screen & multi-Fragment ghost filtering**: `parse_hierarchy_xml` filters out-of-viewport slide-in nodes (with auto-retry in `dump_ui_tree` while a screen is mid-transition) and occluded lower stacked Fragment sibling branches (`--include-offscreen` / `--include-occluded` opt-in); `snap --som` skips `enabled=false` nodes by default (`--include-disabled` opt-in).
+- **P1-5 Physical pixel `screen_size` fix**: `aap state` now resolves physical/override pixels via `wm size` + display orientation (or hot cached `u2.window_size()`), fixing Samsung One UI (Android 16/17) reporting logical dp instead of pixels.
+- **P1-6 IME auto-record/restore & ASCII fast path**: `aap type` uses `adb shell input text` for safe pure ASCII (zero IME switch), automatically records the original system IME before Unicode input, supports `--restore-ime`, and auto-restores original IME on `aap daemon stop` and new `aap prep --restore`.
+- **P1-7 Sub-200ms daemon semantic clicks**: Cached per-serial `window_size` and `animator_duration_scale` + merged single-RPC initial selector check + fast 0.0x animation path cut warm daemon semantic click latency from ~620–720ms down to **~165ms** (and 5-step `daemon + batch` down to **~1.38s**).
+- **P2-8 Semantic blind-spot detection & `aap observe`**: `aap tree` computes `anonymous_clickable_ratio` and empty WebView/Flutter/hybrid container detection (`[WARN] partial_opaque_ui`); new `aap observe` returns lightweight text tree when semantics are clear and automatically attaches a downscaled SoM/JPEG screenshot when blind spots or empty trees occur.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

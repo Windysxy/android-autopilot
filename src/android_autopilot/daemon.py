@@ -332,6 +332,10 @@ def serve_daemon(socket_path: Optional[str] = None, idle_timeout: int = DEFAULT_
                     resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Unknown daemon action: {action}\n"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
     finally:
+        try:
+            device.restore_all_recorded_imes()
+        except Exception:
+            pass
         server.close()
         for p in (path, pid_file):
             if os.path.exists(p):

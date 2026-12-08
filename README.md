@@ -78,13 +78,13 @@ ln -s /path/to/android-autopilot/skills/android-ai-friendly ~/.gemini/config/ski
 
 ## 核心特性
 
-- **语义 UI 树优先（`aap tree`）**：自动过滤纯容器与不可见节点，输出精简可交互清单并缓存编号 `[1..N]`，配合 `aap click --index N` 毫秒级精准点击。
-- **语义选择器与中文直输（`aap click` / `type` / `scroll-to`）**：支持 `--id`、`--text`、`--desc`、`--contains` 定位，支持中文/Unicode 直接输入，支持滚动查找目标并点击。
+- **语义 UI 树优先 + 局部盲区自适应（`aap tree` / `aap observe`）**：严格区分 `text` 与 `content-desc` 聚合来源（不再冒充 `text`），默认自动过滤转场屏外节点与多 Fragment 叠加栈被遮挡的「幽灵节点」；`aap observe` 在语义清晰时只返回 1–3 KB 文本树，检测到高比例无文案卡片或空 WebView/Flutter 混合容器（`partial_opaque_ui`）时自动附带轻量 SoM/JPEG 截图。
+- **高准确度语义操作（`click` / `type` / `swipe` / `scroll-to`）**：支持 `--label` 通用匹配 `text`/`content-desc`、可点击态优先与祖先回溯 + `--clickable`/`--instance N` 显式消歧；`swipe` 支持指定控件/滚轮（`--id`/`--index`/`--desc`）与自定义坐标区间（`--from`/`--to`/`--duration-ms`），`scroll-to` 支持 `--container-id`/`--container-index` 限定滚动容器；`type` 纯 ASCII 走免切输入法快路径，Unicode 自动记录原 IME 并支持 `--restore-ime` / `daemon stop` / `prep --restore` 恢复。
 - **条件轮询等待（`aap wait`）**：按元素出现/消失或顶层 Activity 轮询等待，彻底取代盲目 `sleep`。
 - **抗卡顿自适应容错（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击前采用动态 4 边坐标稳定校验（自动过滤缩放入场 `<12px` 折叠帧与滑入转场屏外坐标，快机首轮 ~80ms 放行，卡顿掉帧机最长等至 `1.5s × 倍率`）、输入前轮询焦点就绪（含跨页搜索栏全局回退）、滚动后布局稳定与触底早停检测、`dump_hierarchy` 瞬时异常自动重试。
 - **零冷启动极速执行（`aap batch` + `aap daemon`）**：支持单进程批量执行多步脚本/JSON（`aap batch`）以及本地 Unix Socket 常驻守护进程（`aap daemon start`），普通 `aap` 命令自动走 ~25ms 轻量客户端复用热 `uiautomator2` 连接，5 步端到端耗时从 4.92s 压至 **1.56s**。
 - **低延迟视觉 + Set-of-Mark 兜底（`aap snap --som`）**：仅在视觉验收或非标准控件场景抓图，自动降采样为轻量 JPEG 并叠加 `#N` 编号框，AI 直接报编号点击，无需心算像素坐标。
-- **结构化系统快照（`aap state` / `notifs` / `logcat`）**：一键返回当前顶层 Activity、屏幕方向、指定包名通知（含 Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`）与最新错误日志。
+- **结构化系统快照（`aap state` / `notifs` / `logcat`）**：一键返回当前顶层 Activity、物理像素分辨率（基于 `wm size` + 旋转修正，规避 Android 16/17 One UI 逻辑 dp 偏差）、屏幕方向、指定包名通知（含 Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`）与最新错误日志。
 - **环境自检与运行时诊断（`aap doctor` + 结构化提示）**：只读检查宿主机 `adb`、设备授权/锁屏/息屏、Android 版本、各厂商输入注入权限（小米/OPPO/vivo/华为精确指引）、动画与常亮状态；运行时自动识别游戏/Canvas 自绘界面（`opaque_ui_surface`）、`FLAG_SECURE` 黑屏截图、`exported="false"` 路由受限与 `INJECT_EVENTS` 拦截。
 - **一键测试机预检（`aap prep`）**：关闭系统过渡动画、USB 常亮防锁屏，自动校验 `uiautomator2` 通道与输入注入权限。
 
@@ -102,13 +102,23 @@ aap devices
 # 首次测试机初始化（关动画、USB 常亮、自检权限）
 aap prep
 
-# 拉取当前页面语义 UI 树（极速，无需截图）
+# 拉取当前页面语义 UI 树或自适应观测（语义清晰仅返树，盲区自动附带截图）
 aap tree -i
+aap observe
 
-# 按编号 / 文本 / ID 精准点击
+# 按编号 / 通用标签（兼容 text 与 content-desc，可点击优先）/ ID 精准点击
 aap click --index 1
-aap click --text "设置"
+aap click --label "设置"
+aap click --text "通知" --clickable --instance 0
 aap click --id widget_toggle_btn
+
+# 局部滚轮/控件滑动与限定容器滚动
+aap swipe up --id wheel_year
+aap swipe --from 180,1200 --to 180,900 --duration-ms 250
+aap scroll-to --label "高级设置" --container-id list --click
+
+# 恢复设备动画与原始系统输入法
+aap prep --restore
 
 # 低端/卡顿设备或重度模拟器模式（放大等待与稳定窗口，快机零拖慢）
 aap --slow click --text "应用"

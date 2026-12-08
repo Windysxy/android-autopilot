@@ -10,7 +10,7 @@ import click
 
 from . import __version__
 from .actions import (
-    dump_ui_tree,
+    dump_ui_tree_detailed,
     open_target,
     perform_click,
     perform_swipe,
@@ -30,6 +30,15 @@ def _emit(data: Any, as_json: bool, text_fallback: Optional[str] = None) -> None
         click.echo(text_fallback)
     else:
         click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _parse_xy(raw: Optional[str], option_name: str = "--xy") -> Optional[tuple[int, int]]:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2:
+        raise click.BadParameter(f"{option_name} expects format `x,y`, e.g. `500,800`")
+    return (int(parts[0]), int(parts[1]))
 
 
 class ContextState:
@@ -123,13 +132,18 @@ def doctor(state: ContextState) -> None:
 @cli.command()
 @click.option("--no-animations/--keep-animations", default=True, help="Disable system animations for faster UI transitions.")
 @click.option("--stay-awake/--no-stay-awake", default=True, help="Keep screen awake while connected via USB.")
+@click.option("--restore", is_flag=True, help="Restore 1.0x animations, default stay-on, and original system IME.")
 @pass_state
-def prep(state: ContextState, no_animations: bool, stay_awake: bool) -> None:
-    """Prepare a test device (disable animations, keep awake, verify uiautomator2 & input permissions)."""
+def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bool) -> None:
+    """Prepare a test device (or `--restore` animations and original IME after testing)."""
     from .setup_device import prepare_device
 
-    serial, d = connect_u2(state.serial)
-    res = prepare_device(serial, d, disable_animations=no_animations, stay_awake=stay_awake)
+    if restore:
+        serial = resolve_serial(state.serial)
+        res = prepare_device(serial, None, restore=True)
+    else:
+        serial, d = connect_u2(state.serial)
+        res = prepare_device(serial, d, disable_animations=no_animations, stay_awake=stay_awake, restore=False)
     _emit(res, state.as_json)
     if not res["ok"]:
         sys.exit(1)
@@ -139,26 +153,44 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool) -> None:
 @click.option("--interactive-only", "-i", is_flag=True, help="Only show clickable/editable/scrollable/checkable elements.")
 @click.option("--max", "max_elements", default=150, show_default=True, help="Maximum elements to emit.")
 @click.option("--compressed", is_flag=True, help="Use compressed UI hierarchy dump.")
+@click.option("--include-occluded", is_flag=True, help="Include nodes from lower stacked Fragments/overlays.")
+@click.option("--include-offscreen", is_flag=True, help="Include nodes whose bounds lie outside the screen viewport.")
 @pass_state
-def tree(state: ContextState, interactive_only: bool, max_elements: int, compressed: bool) -> None:
+def tree(
+    state: ContextState,
+    interactive_only: bool,
+    max_elements: int,
+    compressed: bool,
+    include_occluded: bool,
+    include_offscreen: bool,
+) -> None:
     """Dump pruned semantic UI tree and cache element indices for instant `click --index`."""
     t0 = time.perf_counter()
     serial, d = connect_u2(state.serial)
-    elements, warnings = dump_ui_tree(
+    res = dump_ui_tree_detailed(
         serial,
         d,
         interactive_only=interactive_only,
         max_elements=max_elements,
         compressed=compressed,
         timeout_scale=state.timeout_scale,
+        include_offscreen=include_offscreen,
+        include_occluded=include_occluded,
     )
+    elements = res["elements"]
+    warnings = res["warnings"]
+    meta = res["meta"]
+    quality = res["quality"]
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+
     if state.as_json:
         _emit(
             {
                 "ok": True,
                 "serial": serial,
                 "count": len(elements),
+                "meta": meta,
+                "quality": quality,
                 "warnings": warnings,
                 "elapsed_ms": elapsed_ms,
                 "elements": [asdict(e) for e in elements],
@@ -167,7 +199,14 @@ def tree(state: ContextState, interactive_only: bool, max_elements: int, compres
         )
         return
 
-    lines = [f"# {len(elements)} elements ({elapsed_ms} ms) — use `aap click --index N`"]
+    filtered_notes: list[str] = []
+    if meta.get("offscreen_filtered"):
+        filtered_notes.append(f"{meta['offscreen_filtered']} offscreen")
+    if meta.get("occluded_filtered"):
+        filtered_notes.append(f"{meta['occluded_filtered']} occluded")
+    suffix = f" [filtered: {', '.join(filtered_notes)}]" if filtered_notes else ""
+
+    lines = [f"# {len(elements)} elements ({elapsed_ms} ms){suffix} — use `aap click --index N` or `--label`"]
     for warn in warnings:
         lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn['hint']}")
     lines.extend(e.format_line() for e in elements)
@@ -179,9 +218,12 @@ def tree(state: ContextState, interactive_only: bool, max_elements: int, compres
 @click.option("--text", "-t", default=None, help="Match element text.")
 @click.option("--id", "resource_id", default=None, help="Match resource-id (short name or full pkg:id/name).")
 @click.option("--desc", "-d", default=None, help="Match content-desc.")
+@click.option("--label", "-l", default=None, help="Universal match against either text or content-desc.")
 @click.option("--xy", default=None, help="Fallback raw pixel coordinates as `x,y`.")
-@click.option("--contains", "-c", is_flag=True, help="Use substring match for --text / --desc.")
+@click.option("--contains", "-c", is_flag=True, help="Use substring match for --text / --desc / --label.")
 @click.option("--long", "long_press", is_flag=True, help="Perform a long click.")
+@click.option("--clickable", "clickable_only", is_flag=True, help="Require a clickable node or clickable ancestor.")
+@click.option("--instance", type=int, default=None, help="0-based instance index to disambiguate duplicate matches.")
 @click.option("--wait", "wait_timeout", type=float, default=3.0, show_default=True, help="Max wait seconds for selector.")
 @pass_state
 def click_cmd(
@@ -190,18 +232,16 @@ def click_cmd(
     text: Optional[str],
     resource_id: Optional[str],
     desc: Optional[str],
+    label: Optional[str],
     xy: Optional[str],
     contains: bool,
     long_press: bool,
+    clickable_only: bool,
+    instance: Optional[int],
     wait_timeout: float,
 ) -> None:
-    """Click an element by cached index, resource-id, text, content-desc, or raw x,y."""
-    parsed_xy: Optional[tuple[int, int]] = None
-    if xy:
-        parts = [p.strip() for p in xy.split(",")]
-        if len(parts) != 2:
-            raise click.BadParameter("Expected format `x,y`, e.g. `500,800`")
-        parsed_xy = (int(parts[0]), int(parts[1]))
+    """Click an element by cached index, resource-id, text, content-desc, universal label, or raw x,y."""
+    parsed_xy = _parse_xy(xy, "--xy")
 
     if parsed_xy is not None or index is not None:
         serial = resolve_serial(state.serial)
@@ -215,9 +255,12 @@ def click_cmd(
         text=text,
         resource_id=resource_id,
         desc=desc,
+        label=label,
         xy=parsed_xy,
         contains=contains,
         long_press=long_press,
+        clickable_only=clickable_only,
+        instance=instance,
         wait_timeout=wait_timeout,
         timeout_scale=state.timeout_scale,
     )
@@ -232,8 +275,11 @@ cli.add_command(click_cmd, name="click")
 @click.option("--index", "-n", type=int, default=None, help="Optional cached element index to focus first.")
 @click.option("--id", "resource_id", default=None, help="Optional resource-id to focus first.")
 @click.option("--text", "-t", default=None, help="Optional text selector to focus first.")
+@click.option("--label", "-l", default=None, help="Optional universal text/desc selector to focus first.")
 @click.option("--clear", is_flag=True, help="Clear existing text before typing.")
 @click.option("--enter", is_flag=True, help="Press Enter after typing.")
+@click.option("--restore-ime", is_flag=True, help="Immediately restore original system IME after Unicode input.")
+@click.option("--use-ime", is_flag=True, help="Force uiautomator2 IME input even for pure ASCII text.")
 @pass_state
 def type_cmd(
     state: ContextState,
@@ -241,10 +287,13 @@ def type_cmd(
     index: Optional[int],
     resource_id: Optional[str],
     text: Optional[str],
+    label: Optional[str],
     clear: bool,
     enter: bool,
+    restore_ime: bool,
+    use_ime: bool,
 ) -> None:
-    """Type Unicode/Chinese text into the focused or specified input field."""
+    """Type ASCII or Unicode/Chinese text (auto-records original IME; pure ASCII skips IME switching)."""
     serial, d = connect_u2(state.serial)
     res = perform_type(
         serial,
@@ -253,54 +302,110 @@ def type_cmd(
         index=index,
         resource_id=resource_id,
         text=text,
+        label=label,
         clear=clear,
         enter=enter,
+        restore_ime=restore_ime,
+        use_ime=use_ime,
         timeout_scale=state.timeout_scale,
     )
     _emit(res, state.as_json, f"Typed {res['typed_len']} chars ({res['elapsed_ms']} ms)")
 
 
 @cli.command()
-@click.argument("direction", type=click.Choice(["up", "down", "left", "right"], case_sensitive=False))
+@click.argument("direction", required=False, default=None, type=click.Choice(["up", "down", "left", "right"], case_sensitive=False))
 @click.option("--scale", type=float, default=0.65, show_default=True, help="Swipe distance ratio (0.1 - 0.9).")
+@click.option("--index", "-n", type=int, default=None, help="Swipe inside cached element [N]'s bounds.")
+@click.option("--id", "resource_id", default=None, help="Swipe inside element matching resource-id.")
+@click.option("--desc", "-d", default=None, help="Swipe inside element matching content-desc.")
+@click.option("--label", "-l", default=None, help="Swipe inside element matching text or content-desc.")
+@click.option("--from", "from_raw", default=None, help="Custom start coordinates `x1,y1`.")
+@click.option("--to", "to_raw", default=None, help="Custom end coordinates `x2,y2`.")
+@click.option("--duration-ms", type=int, default=None, help="Custom swipe duration in milliseconds.")
 @pass_state
-def swipe(state: ContextState, direction: str, scale: float) -> None:
-    """Swipe up, down, left, or right."""
-    _, d = connect_u2(state.serial)
-    res = perform_swipe(d, direction=direction, scale=scale)
-    _emit(res, state.as_json, f"Swiped {res['direction']} ({res['elapsed_ms']} ms)")
+def swipe(
+    state: ContextState,
+    direction: Optional[str],
+    scale: float,
+    index: Optional[int],
+    resource_id: Optional[str],
+    desc: Optional[str],
+    label: Optional[str],
+    from_raw: Optional[str],
+    to_raw: Optional[str],
+    duration_ms: Optional[int],
+) -> None:
+    """Swipe full screen, inside a specific control/wheel (`--id`/`--index`), or between `--from` & `--to`."""
+    from_xy = _parse_xy(from_raw, "--from")
+    to_xy = _parse_xy(to_raw, "--to")
+
+    if from_xy is not None and to_xy is not None and duration_ms is not None:
+        serial = resolve_serial(state.serial)
+        d = None
+    elif index is not None and duration_ms is not None:
+        serial = resolve_serial(state.serial)
+        d = None
+    else:
+        serial, d = connect_u2(state.serial)
+
+    res = perform_swipe(
+        d,
+        direction=direction,
+        scale=scale,
+        serial=serial,
+        index=index,
+        resource_id=resource_id,
+        desc=desc,
+        label=label,
+        from_xy=from_xy,
+        to_xy=to_xy,
+        duration_ms=duration_ms,
+    )
+    _emit(res, state.as_json, f"Swiped {res['direction']} {res['from']} -> {res['to']} ({res['elapsed_ms']} ms)")
 
 
 @cli.command(name="scroll-to")
 @click.option("--text", "-t", default=None, help="Target text to scroll to.")
 @click.option("--id", "resource_id", default=None, help="Target resource-id to scroll to.")
 @click.option("--desc", "-d", default=None, help="Target content-desc to scroll to.")
+@click.option("--label", "-l", default=None, help="Universal match against either text or content-desc.")
 @click.option("--exact", is_flag=True, help="Require exact match instead of substring.")
 @click.option("--direction", default="up", show_default=True, type=click.Choice(["up", "down", "left", "right"]))
 @click.option("--max-swipes", default=8, show_default=True)
-@click.option("--click", "click_found", is_flag=True, help="Click immediately once found.")
+@click.option("--click", "click_found", is_flag=True, help="Click immediately once found (clickable-first).")
+@click.option("--clickable", "clickable_only", is_flag=True, help="Only match clickable elements or clickable ancestors.")
+@click.option("--container-id", default=None, help="Restrict scroll swipes to container matching resource-id.")
+@click.option("--container-index", type=int, default=None, help="Restrict scroll swipes to cached element [N]'s bounds.")
 @pass_state
 def scroll_to_cmd(
     state: ContextState,
     text: Optional[str],
     resource_id: Optional[str],
     desc: Optional[str],
+    label: Optional[str],
     exact: bool,
     direction: str,
     max_swipes: int,
     click_found: bool,
+    clickable_only: bool,
+    container_id: Optional[str],
+    container_index: Optional[int],
 ) -> None:
-    """Scroll until a target element appears (and optionally click it)."""
+    """Scroll (optionally inside a specific container) until a target element appears."""
     serial, d = connect_u2(state.serial)
     res = scroll_to_element(
         d,
         text=text,
         resource_id=resource_id,
         desc=desc,
+        label=label,
         contains=not exact,
         direction=direction,
         max_swipes=max_swipes,
         click_found=click_found,
+        clickable_only=clickable_only,
+        container_id=container_id,
+        container_index=container_index,
         serial=serial,
         timeout_scale=state.timeout_scale,
     )
@@ -311,9 +416,10 @@ def scroll_to_cmd(
 @click.option("--text", "-t", default=None, help="Wait for element text.")
 @click.option("--id", "resource_id", default=None, help="Wait for resource-id.")
 @click.option("--desc", "-d", default=None, help="Wait for content-desc.")
+@click.option("--label", "-l", default=None, help="Wait for element matching text or content-desc.")
 @click.option("--activity", default=None, help="Wait for top activity substring.")
 @click.option("--pkg", "package", default=None, help="Wait for top package substring.")
-@click.option("--exact", is_flag=True, help="Require exact match for --text / --desc.")
+@click.option("--exact", is_flag=True, help="Require exact match for --text / --desc / --label.")
 @click.option("--gone", is_flag=True, help="Wait until the UI element disappears.")
 @click.option("--timeout", type=float, default=10.0, show_default=True, help="Max wait seconds.")
 @pass_state
@@ -322,6 +428,7 @@ def wait(
     text: Optional[str],
     resource_id: Optional[str],
     desc: Optional[str],
+    label: Optional[str],
     activity: Optional[str],
     package: Optional[str],
     exact: bool,
@@ -329,7 +436,7 @@ def wait(
     timeout: float,
 ) -> None:
     """Poll until a UI element or activity condition is met (replaces blind sleep)."""
-    if any(v is not None for v in (text, resource_id, desc)):
+    if any(v is not None for v in (text, resource_id, desc, label)):
         serial, d = connect_u2(state.serial)
     else:
         serial = resolve_serial(state.serial)
@@ -340,6 +447,7 @@ def wait(
         text=text,
         resource_id=resource_id,
         desc=desc,
+        label=label,
         activity=activity,
         package=package,
         contains=not exact,
@@ -375,8 +483,18 @@ def open_cmd(state: ContextState, target: str) -> None:
 @click.option("--max-width", type=int, default=1080, show_default=True, help="Downscale max width in pixels (0 = native).")
 @click.option("--quality", type=int, default=80, show_default=True, help="JPEG quality (1-95).")
 @click.option("--som", is_flag=True, help="Overlay Set-of-Mark numbered bounding boxes and print element legend.")
+@click.option("--include-occluded", is_flag=True, help="Include occluded lower-Fragment elements in SoM boxes.")
+@click.option("--include-disabled", is_flag=True, help="Include disabled (`enabled=false`) elements in SoM boxes.")
 @pass_state
-def snap(state: ContextState, output_path: Optional[str], max_width: int, quality: int, som: bool) -> None:
+def snap(
+    state: ContextState,
+    output_path: Optional[str],
+    max_width: int,
+    quality: int,
+    som: bool,
+    include_occluded: bool,
+    include_disabled: bool,
+) -> None:
     """Capture a fast downscaled screenshot (optionally with Set-of-Mark #N boxes)."""
     from .vision import capture_snapshot
 
@@ -388,6 +506,8 @@ def snap(state: ContextState, output_path: Optional[str], max_width: int, qualit
         max_width=max_width,
         quality=quality,
         som=som,
+        include_occluded=include_occluded,
+        include_disabled=include_disabled,
     )
     elements = res.pop("elements")
     if state.as_json:
@@ -403,8 +523,65 @@ def snap(state: ContextState, output_path: Optional[str], max_width: int, qualit
     if som and elements:
         lines.append("# Set-of-Mark clickable elements (use `aap click --index N`):")
         for e in elements:
-            if e.clickable or e.editable or e.checkable or e.long_clickable:
+            if (e.clickable or e.editable or e.checkable or e.long_clickable) and (include_disabled or e.enabled):
                 lines.append(e.format_line())
+    click.echo("\n".join(lines))
+
+
+@cli.command()
+@click.option("--interactive-only/--all-nodes", "-i", default=True, show_default=True, help="Emit interactive nodes only (default) or all labeled nodes.")
+@click.option("--max", "max_elements", default=150, show_default=True, help="Maximum elements to emit.")
+@click.option("--out", "-o", "output_path", default=None, help="Optional output JPEG path when visual fallback triggers.")
+@click.option("--max-width", type=int, default=1080, show_default=True, help="Downscale width when visual fallback triggers.")
+@click.option("--quality", type=int, default=75, show_default=True, help="JPEG quality when visual fallback triggers.")
+@click.option("--som/--no-som", default=True, show_default=True, help="Overlay Set-of-Mark boxes when visual fallback triggers.")
+@click.option("--force-snap", is_flag=True, help="Always attach a screenshot alongside the semantic tree.")
+@click.option("--include-occluded", is_flag=True, help="Include occluded lower-Fragment elements.")
+@pass_state
+def observe(
+    state: ContextState,
+    interactive_only: bool,
+    max_elements: int,
+    output_path: Optional[str],
+    max_width: int,
+    quality: int,
+    som: bool,
+    force_snap: bool,
+    include_occluded: bool,
+) -> None:
+    """Adaptive observation: returns lightweight tree when semantics are clear, auto-attaches JPEG/SoM on blind spots."""
+    from .vision import observe_screen
+
+    serial, d = connect_u2(state.serial)
+    res = observe_screen(
+        serial,
+        d,
+        interactive_only=interactive_only,
+        max_elements=max_elements,
+        output_path=output_path,
+        max_width=max_width,
+        quality=quality,
+        som=som,
+        force_snap=force_snap,
+        include_occluded=include_occluded,
+        timeout_scale=state.timeout_scale,
+    )
+    elements = res.pop("elements")
+    if state.as_json:
+        res["elements"] = [asdict(e) for e in elements]
+        _emit(res, True)
+        return
+
+    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms)"]
+    for warn in res["warnings"]:
+        lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn['hint']}")
+    if res["snapshot"]:
+        snap_info = res["snapshot"]
+        lines.append(
+            f"# Visual fallback attached: {snap_info['path']} "
+            f"({snap_info['output_size'][0]}x{snap_info['output_size'][1]}, som={snap_info['som']})"
+        )
+    lines.extend(e.format_line() for e in elements)
     click.echo("\n".join(lines))
 
 
@@ -414,7 +591,7 @@ def snap(state: ContextState, output_path: Optional[str], max_width: int, qualit
 @click.option("--log-lines", type=int, default=15, show_default=True)
 @pass_state
 def state_cmd(state: ContextState, package: Optional[str], no_notifs: bool, log_lines: int) -> None:
-    """Inspect structured device state: top activity, screen orientation, notifications, recent errors."""
+    """Inspect structured device state: top activity, pixel screen size, orientation, notifications, recent errors."""
     serial = resolve_serial(state.serial)
     res = inspect_device_state(
         serial,
@@ -549,7 +726,7 @@ def daemon_start(state: ContextState, idle_timeout: int, foreground: bool) -> No
 @daemon.command(name="stop")
 @pass_state
 def daemon_stop(state: ContextState) -> None:
-    """Stop the local background daemon."""
+    """Stop the local background daemon (and automatically restore any recorded system IME)."""
     from .daemon import stop_daemon
 
     res = stop_daemon()

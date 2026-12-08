@@ -215,6 +215,8 @@ class _ScrollDevice:
 
             @property
             def info(self) -> dict:
+                if not self.exists:
+                    raise RuntimeError("UiObjectNotFoundError")
                 return _bounds(500, 1200)
 
             def click(self) -> None:

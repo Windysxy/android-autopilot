@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -11,6 +15,13 @@ if TYPE_CHECKING:
 
 _ADB_PATH_CACHE: Optional[str] = None
 _U2_CACHE: dict[str, Any] = {}
+_WINDOW_SIZE_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
+_ANIM_SCALE_CACHE: dict[str, tuple[Optional[float], float]] = {}
+_ORIGINAL_IME_MEM: dict[str, str] = {}
+
+_WINDOW_SIZE_TTL_SEC = 10.0
+_ANIM_SCALE_TTL_SEC = 15.0
+_ADB_IME_MARKERS = ("adbkeyboard", "fastinputime", "com.github.uiautomator")
 
 
 @dataclass
@@ -131,12 +142,144 @@ def connect_u2(serial: Optional[str] = None, use_cache: bool = True) -> tuple[st
     return resolved, device
 
 
+def get_cached_u2(serial: str) -> Optional[Any]:
+    return _U2_CACHE.get(serial)
+
+
 def invalidate_u2(serial: Optional[str] = None) -> None:
     if serial is None:
         _U2_CACHE.clear()
+        _WINDOW_SIZE_CACHE.clear()
+        _ANIM_SCALE_CACHE.clear()
     else:
         _U2_CACHE.pop(serial, None)
+        _WINDOW_SIZE_CACHE.pop(serial, None)
+        _ANIM_SCALE_CACHE.pop(serial, None)
 
 
 def cached_u2_serials() -> list[str]:
     return sorted(_U2_CACHE.keys())
+
+
+def get_cached_window_size(
+    serial: str,
+    d: Optional[Any] = None,
+    force_refresh: bool = False,
+) -> Optional[tuple[int, int]]:
+    now = time.monotonic()
+    if not force_refresh and serial in _WINDOW_SIZE_CACHE:
+        size, ts = _WINDOW_SIZE_CACHE[serial]
+        if (now - ts) < _WINDOW_SIZE_TTL_SEC:
+            return size
+
+    dev = d or _U2_CACHE.get(serial)
+    if dev is not None:
+        try:
+            w, h = dev.window_size()
+            if w > 0 and h > 0:
+                _WINDOW_SIZE_CACHE[serial] = ((int(w), int(h)), now)
+                return (int(w), int(h))
+        except Exception:
+            pass
+    return _WINDOW_SIZE_CACHE[serial][0] if serial in _WINDOW_SIZE_CACHE else None
+
+
+def set_cached_window_size(serial: str, size: tuple[int, int]) -> None:
+    if size[0] > 0 and size[1] > 0:
+        _WINDOW_SIZE_CACHE[serial] = (size, time.monotonic())
+
+
+def invalidate_window_size(serial: Optional[str] = None) -> None:
+    if serial is None:
+        _WINDOW_SIZE_CACHE.clear()
+    else:
+        _WINDOW_SIZE_CACHE.pop(serial, None)
+
+
+def get_cached_anim_scale(serial: str, force_refresh: bool = False) -> Optional[float]:
+    now = time.monotonic()
+    if not force_refresh and serial in _ANIM_SCALE_CACHE:
+        val, ts = _ANIM_SCALE_CACHE[serial]
+        if (now - ts) < _ANIM_SCALE_TTL_SEC:
+            return val
+    res = run_adb(["shell", "settings", "get", "global", "animator_duration_scale"], serial=serial, check=False)
+    raw = (res.stdout or "").strip()
+    scale: Optional[float]
+    try:
+        scale = float(raw) if raw and raw != "null" else 1.0
+    except ValueError:
+        scale = None
+    _ANIM_SCALE_CACHE[serial] = (scale, now)
+    return scale
+
+
+def invalidate_anim_scale(serial: Optional[str] = None) -> None:
+    if serial is None:
+        _ANIM_SCALE_CACHE.clear()
+    else:
+        _ANIM_SCALE_CACHE.pop(serial, None)
+
+
+def _ime_state_file(serial: str) -> Path:
+    safe_serial = re.sub(r"[^A-Za-z0-9_.-]", "_", serial)
+    cache_dir = Path(tempfile.gettempdir()) / "android-autopilot"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"{safe_serial}-orig-ime.txt"
+
+
+def _is_test_ime(ime_id: str) -> bool:
+    lower = (ime_id or "").lower()
+    return any(marker in lower for marker in _ADB_IME_MARKERS)
+
+
+def record_original_ime(serial: str) -> Optional[str]:
+    """Record the device's original default IME (ignoring AdbKeyboard/FastInputIME)."""
+    if serial in _ORIGINAL_IME_MEM:
+        return _ORIGINAL_IME_MEM[serial]
+    state_file = _ime_state_file(serial)
+    if state_file.exists():
+        saved = state_file.read_text(encoding="utf-8").strip()
+        if saved and not _is_test_ime(saved):
+            _ORIGINAL_IME_MEM[serial] = saved
+            return saved
+
+    res = run_adb(["shell", "settings", "get", "secure", "default_input_method"], serial=serial, check=False)
+    current = (res.stdout or "").strip()
+    if current and current != "null" and not _is_test_ime(current):
+        _ORIGINAL_IME_MEM[serial] = current
+        try:
+            state_file.write_text(current, encoding="utf-8")
+        except OSError:
+            pass
+        return current
+    return None
+
+
+def get_recorded_ime(serial: str) -> Optional[str]:
+    if serial in _ORIGINAL_IME_MEM:
+        return _ORIGINAL_IME_MEM[serial]
+    state_file = _ime_state_file(serial)
+    if state_file.exists():
+        saved = state_file.read_text(encoding="utf-8").strip()
+        if saved and not _is_test_ime(saved):
+            _ORIGINAL_IME_MEM[serial] = saved
+            return saved
+    return None
+
+
+def restore_original_ime(serial: str) -> Optional[str]:
+    """Restore previously recorded default IME via `ime set`, returning the restored IME id or None."""
+    orig = get_recorded_ime(serial)
+    if not orig:
+        return None
+    res = run_adb(["shell", "ime", "set", orig], serial=serial, check=False)
+    if res.returncode == 0:
+        return orig
+    return None
+
+
+def restore_all_recorded_imes() -> dict[str, Optional[str]]:
+    restored: dict[str, Optional[str]] = {}
+    for serial in list(_ORIGINAL_IME_MEM.keys()):
+        restored[serial] = restore_original_ime(serial)
+    return restored

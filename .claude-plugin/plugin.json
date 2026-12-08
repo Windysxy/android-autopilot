@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "android-autopilot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Fast, semantic-first Android UI automation & debugging skills (android-autopilot CLI + android-ai-friendly engineering playbook).",
   "author": {
     "name": "Windysxy"

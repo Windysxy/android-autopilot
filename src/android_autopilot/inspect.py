@@ -7,13 +7,67 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     import uiautomator2 as u2
 
-from .device import run_adb
+from .device import get_cached_u2, get_cached_window_size, run_adb, set_cached_window_size
 
 NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^:]+:\s+pkg=([^\s]+).*?flags=([^\s)]+)")
 RESUMED_ACTIVITY_RE = re.compile(
     r"(?:topResumedActivity|mResumedActivity)=ActivityRecord\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)"
 )
 FOCUS_WINDOW_RE = re.compile(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)")
+WM_OVERRIDE_RE = re.compile(r"Override size:\s*(\d+)x(\d+)")
+WM_PHYSICAL_RE = re.compile(r"Physical size:\s*(\d+)x(\d+)")
+ORIENTATION_RE = re.compile(r"(?:orientation=|SurfaceOrientation:\s*|mCurrentRotation=ROTATION_)(\d+)")
+
+
+def parse_wm_size_output(wm_output: str, rotation: int = 0) -> tuple[int, int]:
+    """Parse `wm size` physical/override pixels and orient them according to current rotation.
+
+    Avoids the Android 16/17 One UI pitfall where `dumpsys window displays` `cur=`
+    can report logical dp (e.g. 360x780) instead of real physical pixels (1080x2340).
+    """
+    m = WM_OVERRIDE_RE.search(wm_output or "") or WM_PHYSICAL_RE.search(wm_output or "")
+    if not m:
+        return (0, 0)
+    w, h = int(m.group(1)), int(m.group(2))
+    # rotation 1 (90°) or 3 (270°) swaps natural width/height
+    if rotation in (1, 3, 90, 270):
+        return (h, w)
+    return (w, h)
+
+
+def get_screen_size(serial: str, d: Optional["u2.Device"] = None) -> tuple[int, int]:
+    """Return physical pixel `[width, height]` matching UI tree coordinate units."""
+    hot = d or get_cached_u2(serial)
+    if hot is not None:
+        cached = get_cached_window_size(serial, hot)
+        if cached and cached[0] > 0 and cached[1] > 0:
+            return cached
+
+    res = run_adb(
+        [
+            "shell",
+            "wm size; dumpsys display | grep -m1 'mViewports='; dumpsys input | grep -m1 'SurfaceOrientation'",
+        ],
+        serial=serial,
+        check=False,
+    )
+    out = res.stdout or ""
+    rot_m = ORIENTATION_RE.search(out)
+    rotation = int(rot_m.group(1)) if rot_m else 0
+    w, h = parse_wm_size_output(out, rotation=rotation)
+    if w > 0 and h > 0:
+        set_cached_window_size(serial, (w, h))
+        return (w, h)
+
+    # Secondary fallback: DisplayViewport deviceWidth/deviceHeight (also pixels, never dp)
+    dv_w = re.search(r"deviceWidth=(\d+)", out)
+    dv_h = re.search(r"deviceHeight=(\d+)", out)
+    if dv_w and dv_h:
+        size = (int(dv_w.group(1)), int(dv_h.group(1)))
+        set_cached_window_size(serial, size)
+        return size
+
+    return (0, 0)
 
 
 def get_top_activity(serial: str) -> dict[str, str]:
@@ -119,7 +173,7 @@ def get_logcat(
 
 def inspect_device_state(
     serial: str,
-    d: Optional[u2.Device] = None,
+    d: Optional["u2.Device"] = None,
     package: Optional[str] = None,
     include_notifications: bool = True,
     log_lines: int = 15,
@@ -129,7 +183,7 @@ def inspect_device_state(
     meta_res = run_adb(
         [
             "shell",
-            "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; dumpsys power | grep -m1 'mWakefulness='; dumpsys window displays | grep -m1 'cur='",
+            "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; dumpsys power | grep -m1 'mWakefulness='",
         ],
         serial=serial,
         check=False,
@@ -139,15 +193,11 @@ def inspect_device_state(
     android_ver = meta_lines[1] if len(meta_lines) > 1 else ""
     sdk = meta_lines[2] if len(meta_lines) > 2 else ""
     wakefulness = ""
-    w, h = 0, 0
     for ln in meta_lines[3:]:
         if "mWakefulness=" in ln:
             wakefulness = ln.split("mWakefulness=", 1)[1].strip()
-        if "cur=" in ln:
-            m = re.search(r"cur=(\d+)x(\d+)", ln)
-            if m:
-                w, h = int(m.group(1)), int(m.group(2))
 
+    w, h = get_screen_size(serial, d=d)
     target_pkg = package or current.get("package") or None
 
     state: dict[str, Any] = {

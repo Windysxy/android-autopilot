@@ -10,8 +10,9 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
 ## Core Operating Rules (Semantic-First)
 
 1. **NEVER start with a raw `adb screencap` just to find where to tap.**
-   - Run `aap tree -i` (or `aap tree`) first to inspect the pruned semantic UI tree.
-   - Tap directly by cached index (`aap click --index N`), `resource-id` (`aap click --id <short_id>`), `text` (`aap click --text "..."`), or `content-desc` (`aap click --desc "..."`).
+   - Run `aap observe` (adaptive: returns lightweight text tree when semantics are clean, automatically attaches JPEG/SoM when hybrid/WebView/unlabeled blind spots are detected) or `aap tree -i` first.
+   - Tap directly by cached index (`aap click --index N`), universal label (`aap click --label "..."` — matches BOTH `text` and `content-desc` and prefers clickable nodes/ancestors!), `resource-id` (`aap click --id <short_id>`), `text`, or `content-desc`.
+   - Use `--clickable` or `--instance N` when multiple elements share identical labels.
 2. **Inspect structured state before guessing why something failed.**
    - Run `aap state --pkg <package>` to see top Activity, screen orientation, active notifications (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`), and recent `logcat` errors in one call.
 3. **Replace blind `sleep` with conditional waits.**
@@ -33,17 +34,22 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
 aap doctor                   # Read-only pre-flight check (host + OEM perms + optimal hints)
 aap devices
 aap prep                     # Disable animations + USB stay-awake + verify u2 & input perms
+aap prep --restore           # Restore 1.0x animations, stay-on, and original system IME
 
 # 2. Fast semantic UI navigation (no screenshots needed)
-aap tree                     # Pruned UI tree + caches indices [1..N]
+aap observe                  # Adaptive: tree only on native UI; auto-attaches JPEG/SoM on blind spots
+aap tree                     # Pruned UI tree (filters off-screen & occluded stacked Fragments)
 aap tree -i                  # Interactive elements only (buttons, toggles, inputs)
 aap click --index 3          # Tap cached element [3] (~30-80ms)
-aap click --text "设置"      # Tap by exact text (add -c for substring)
+aap click --label "设置"     # Universal match (text OR content-desc, clickable-first!)
+aap click --text "设置" --clickable --instance 0
 aap click --id widget_toggle_btn
 aap click --desc "返回" -c
-aap type "hello 中文" --id search_input --clear --enter
-aap scroll-to --text "高级设置" --click
-aap swipe up
+aap type "hello" --id search_input                  # Pure ASCII skips IME switching
+aap type "中文" --id search_input --restore-ime      # Unicode auto-records & restores original IME
+aap scroll-to --label "高级设置" --container-id list --click
+aap swipe up --id wheel_year                        # Swipe inside a specific wheel/control bounds
+aap swipe --from 180,1200 --to 180,900 --duration-ms 250
 aap key back                 # back | home | recent | enter
 
 # 3. Wait & jump directly

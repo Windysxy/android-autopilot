@@ -44,7 +44,29 @@ def detect_opaque_surface(xml_content: str, interactive_count: int) -> Optional[
         return {
             "code": "opaque_ui_surface",
             "message": "Current screen appears to be a Canvas/Game/SurfaceView with no exposed Android accessibility nodes.",
-            "hint": "Use `aap snap` for visual inspection and `aap click --xy x,y` for interaction.",
+            "hint": "Use `aap snap` or `aap observe` for visual inspection and `aap click --xy x,y` for interaction.",
+        }
+    return None
+
+
+def detect_partial_opaque_ui(quality: dict[str, Any]) -> Optional[dict[str, str]]:
+    """Detect localized semantic blind spots (unlabeled hybrid cards or empty WebView/Flutter containers)."""
+    clickable_count = int(quality.get("clickable_count") or 0)
+    anon_ratio = float(quality.get("anonymous_clickable_ratio") or 0.0)
+    empty_hybrid = bool(quality.get("empty_hybrid_container"))
+
+    if empty_hybrid:
+        return {
+            "code": "partial_opaque_ui",
+            "message": "Large WebView/Flutter/hybrid container detected with little or no exposed semantic accessibility text.",
+            "hint": "Use `aap observe` or `aap snap --som` to ground visual elements that are missing from the UI tree.",
+        }
+    if clickable_count >= 4 and anon_ratio >= 0.5:
+        pct = int(round(anon_ratio * 100))
+        return {
+            "code": "partial_opaque_ui",
+            "message": f"{pct}% of clickable elements ({quality.get('anonymous_clickable_count')}/{clickable_count}) have no text, content-desc, or resource-id.",
+            "hint": "This screen likely contains hybrid/custom-drawn cards or overlays. Use `aap observe` or `aap snap --som` for visual grounding.",
         }
     return None
 

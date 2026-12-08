@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from PIL import Image
+
+from android_autopilot.actions import (
+    _candidate_selectors,
+    perform_click,
+    perform_swipe,
+    perform_type,
+)
+from android_autopilot.device import (
+    _ORIGINAL_IME_MEM,
+    invalidate_u2,
+    record_original_ime,
+    restore_original_ime,
+    set_cached_window_size,
+)
+from android_autopilot.diagnostics import detect_partial_opaque_ui
+from android_autopilot.inspect import parse_wm_size_output
+from android_autopilot.ui_tree import (
+    UiElement,
+    compute_tree_quality,
+    find_clickable_ancestor_bounds,
+    parse_hierarchy_with_meta,
+)
+from android_autopilot.vision import _annotate_som, observe_screen
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Aggregated label fidelity & universal --label selector
+# ---------------------------------------------------------------------------
+def test_p0_1_desc_only_child_does_not_masquerade_as_text():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+    <hierarchy rotation="0">
+      <node text="" content-desc="" resource-id="pkg:id/row_a" class="android.widget.LinearLayout"
+            package="pkg" clickable="true" enabled="true" bounds="[0,200][1080,340]">
+        <node text="" content-desc="设置项A" resource-id="" class="android.view.View"
+              package="pkg" clickable="false" enabled="true" bounds="[40,220][500,320]" />
+      </node>
+    </hierarchy>
+    """
+    elements, _ = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(1080, 2340))
+    assert len(elements) == 1
+    row = elements[0]
+    assert row.text == ""
+    assert row.content_desc == "设置项A"
+    assert row.label == "设置项A"
+    assert row.label_source == "child_desc"
+    line = row.format_line()
+    assert 'desc="设置项A"' in line
+    assert 'text="设置项A"' not in line
+
+
+def test_p0_1_label_selector_builds_both_text_and_desc():
+    calls = []
+
+    class _FakeDev:
+        def __call__(self, **kwargs):
+            calls.append(kwargs)
+            return kwargs
+
+    sels = _candidate_selectors(_FakeDev(), label="设置项A", contains=True)
+    assert len(sels) == 2
+    assert {"textContains": "设置项A"} in calls
+    assert {"descriptionContains": "设置项A"} in calls
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Clickable-first matching & clickable ancestor resolution
+# ---------------------------------------------------------------------------
+def test_p0_2_find_clickable_ancestor_skips_section_header():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+    <hierarchy rotation="0">
+      <node text="" content-desc="" class="android.widget.LinearLayout" clickable="false" enabled="true" bounds="[0,0][1080,2340]">
+        <node text="通知" content-desc="" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,100][300,160]" />
+        <node text="" content-desc="" class="android.widget.LinearLayout" clickable="true" enabled="true" bounds="[0,200][1080,360]">
+          <node text="通知" content-desc="" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,240][300,320]" />
+        </node>
+      </node>
+    </hierarchy>
+    """
+    bounds = find_clickable_ancestor_bounds(xml, text="通知")
+    assert bounds == [0, 200, 1080, 360]
+
+
+# ---------------------------------------------------------------------------
+# P0-3: Targeted swipe inside control bounds & custom coordinates
+# ---------------------------------------------------------------------------
+def test_p0_3_swipe_inside_narrow_date_wheel_column():
+    swiped = []
+
+    class _Dev:
+        def swipe(self, x1, y1, x2, y2, steps=12, duration=None):
+            swiped.append((x1, y1, x2, y2, steps, duration))
+
+        def __call__(self, **kwargs):
+            class _Sel:
+                info = {"bounds": {"left": 0, "top": 800, "right": 360, "bottom": 1400}}
+
+            return _Sel()
+
+    res = perform_swipe(_Dev(), direction="up", resource_id="wheel_year", scale=0.6)
+    assert res["ok"] is True
+    x1, y1 = res["from"]
+    x2, y2 = res["to"]
+    # Strictly inside left column [0..360] (never at screen center 540!)
+    assert 30 <= x1 <= 330 and x1 == x2
+    assert 860 <= y2 < y1 <= 1340
+
+
+def test_p0_3_swipe_custom_from_to_coords_and_duration():
+    captured = []
+
+    class _Dev:
+        def swipe(self, x1, y1, x2, y2, duration=None, steps=None):
+            captured.append((x1, y1, x2, y2, duration))
+
+    res = perform_swipe(_Dev(), from_xy=(180, 1200), to_xy=(180, 900), duration_ms=300)
+    assert res["direction"] == "custom"
+    assert res["from"] == [180, 1200]
+    assert res["to"] == [180, 900]
+    assert captured == [(180, 1200, 180, 900, 0.3)]
+
+
+# ---------------------------------------------------------------------------
+# P0-4: Off-screen filtering, multi-Fragment occlusion, and SoM disabled skip
+# ---------------------------------------------------------------------------
+def test_p0_4_filters_offscreen_and_occluded_fragment_ghosts():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+    <hierarchy rotation="0">
+      <node text="" content-desc="" class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2340]">
+        <!-- Older Fragment 1 occluded by Fragment 2 -->
+        <node text="" content-desc="" class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2340]">
+          <node text="旧页面幽灵按钮" content-desc="" class="android.widget.Button" clickable="true" enabled="false" bounds="[100,400][500,520]" />
+        </node>
+        <!-- Active Fragment 2 covering full screen -->
+        <node text="" content-desc="" class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1080,2340]">
+          <node text="当前页面按钮" content-desc="" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][500,520]" />
+          <node text="屏外转场节点" content-desc="" class="android.widget.Button" clickable="true" enabled="true" bounds="[1200,400][1800,520]" />
+        </node>
+      </node>
+    </hierarchy>
+    """
+    elements, meta = parse_hierarchy_with_meta(xml, interactive_only=True, screen_size=(1080, 2340))
+    texts = [e.text for e in elements]
+    assert texts == ["当前页面按钮"]
+    assert meta["occluded_filtered"] >= 1
+    assert meta["offscreen_filtered"] == 1
+
+    # Opt-in flags bring them back when explicitly requested
+    all_elems, _ = parse_hierarchy_with_meta(
+        xml, interactive_only=True, screen_size=(1080, 2340), include_offscreen=True, include_occluded=True
+    )
+    assert len(all_elems) == 3
+
+
+def test_p0_4_som_skips_disabled_elements_by_default():
+    base = Image.new("RGB", (200, 200), (255, 255, 255))
+    disabled_elem = UiElement(
+        index=1, role="button", resource_id="", text="Ghost", content_desc="", package="pkg",
+        class_name="Button", bounds=[20, 20, 120, 80], center=[70, 50],
+        clickable=True, long_clickable=False, scrollable=False, checkable=False,
+        checked=False, editable=False, enabled=False, focused=False,
+    )
+    out = _annotate_som(base, [disabled_elem], scale_x=1.0, scale_y=1.0, include_disabled=False)
+    # Image stays pure white because disabled node was skipped
+    assert out.getextrema() == ((255, 255), (255, 255), (255, 255))
+
+
+# ---------------------------------------------------------------------------
+# P1-5: Physical pixel screen_size parsing (One UI Android 17 fix)
+# ---------------------------------------------------------------------------
+def test_p1_5_parse_wm_size_physical_override_and_rotation():
+    assert parse_wm_size_output("Physical size: 1080x2340\n", rotation=0) == (1080, 2340)
+    assert parse_wm_size_output("Physical size: 2136x3200\n", rotation=1) == (3200, 2136)
+    assert parse_wm_size_output("Physical size: 1080x2400\nOverride size: 1440x3200\n", rotation=0) == (1440, 3200)
+
+
+# ---------------------------------------------------------------------------
+# P1-6: IME record/restore & pure ASCII fast path
+# ---------------------------------------------------------------------------
+def test_p1_6_ime_record_ignores_adb_keyboard_and_restores(monkeypatch, tmp_path):
+    _ORIGINAL_IME_MEM.clear()
+    monkeypatch.setattr("android_autopilot.device._ime_state_file", lambda s: tmp_path / f"{s}.ime")
+    adb_calls = []
+
+    def _fake_adb(args, serial=None, check=True, timeout=30.0):
+        adb_calls.append(args)
+        if args[:3] == ["shell", "settings", "get"]:
+            return type("R", (), {"returncode": 0, "stdout": "com.samsung.android.honeyboard/.HoneyBoard\n", "stderr": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("android_autopilot.device.run_adb", _fake_adb)
+    orig = record_original_ime("DEV1")
+    assert orig == "com.samsung.android.honeyboard/.HoneyBoard"
+    restored = restore_original_ime("DEV1")
+    assert restored == "com.samsung.android.honeyboard/.HoneyBoard"
+    assert ["shell", "ime", "set", "com.samsung.android.honeyboard/.HoneyBoard"] in adb_calls
+
+
+def test_p1_6_type_ascii_fast_path_skips_u2_ime(monkeypatch):
+    adb_calls = []
+
+    def _fake_adb(args, serial=None, check=True, timeout=30.0):
+        adb_calls.append(args)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("android_autopilot.actions.run_adb", _fake_adb)
+    dev = MagicMock()
+    res = perform_type("DEV1", dev, content="hello world")
+    assert res["ascii_fast_path"] is True
+    assert ["shell", "input", "text", "hello%sworld"] in adb_calls
+    dev.send_keys.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# P1-7: Cached window_size + 0.0x fast semantic click skips redundant RPC
+# ---------------------------------------------------------------------------
+def test_p1_7_click_fast_path_at_zero_anim_skips_second_rpc(monkeypatch):
+    invalidate_u2("FAST1")
+    set_cached_window_size("FAST1", (1080, 2340))
+    monkeypatch.setattr("android_autopilot.actions.get_cached_anim_scale", lambda s: 0.0)
+    tapped = []
+    monkeypatch.setattr("android_autopilot.actions._adb_tap", lambda s, x, y, long_press=False: tapped.append((x, y)))
+
+    info_calls = []
+
+    class _Sel:
+        @property
+        def info(self):
+            info_calls.append(1)
+            return {"clickable": True, "bounds": {"left": 100, "top": 200, "right": 500, "bottom": 300}}
+
+    class _Dev:
+        def window_size(self):
+            raise AssertionError("Should use cached window_size, not call RPC!")
+
+        def __call__(self, **kwargs):
+            return _Sel()
+
+    res = perform_click("FAST1", _Dev(), text="Settings")
+    assert res["ok"] is True
+    assert tapped == [(300, 250)]
+    assert len(info_calls) == 1  # Only 1 RPC total!
+
+
+# ---------------------------------------------------------------------------
+# P2-8: Partial opaque UI detection & adaptive `observe_screen`
+# ---------------------------------------------------------------------------
+def test_p2_8_detects_anonymous_cards_and_empty_webview():
+    anon_elems = [
+        UiElement(
+            index=i, role="item", resource_id="", text="", content_desc="", package="pkg",
+            class_name="View", bounds=[0, i * 100, 1080, (i + 1) * 100], center=[540, i * 100 + 50],
+            clickable=True, long_clickable=False, scrollable=False, checkable=False,
+            checked=False, editable=False, enabled=True, focused=False,
+        )
+        for i in range(1, 6)
+    ]
+    q = compute_tree_quality("<hierarchy/>", anon_elems, screen_size=(1080, 2340))
+    assert q["anonymous_clickable_ratio"] == 1.0
+    warn = detect_partial_opaque_ui(q)
+    assert warn is not None and warn["code"] == "partial_opaque_ui"
+
+    wv_xml = """<hierarchy>
+      <node class="android.webkit.WebView" bounds="[0,100][1080,2200]" clickable="true" enabled="true" text="" content-desc="" />
+    </hierarchy>"""
+    q_wv = compute_tree_quality(wv_xml, [], screen_size=(1080, 2340))
+    assert q_wv["empty_hybrid_container"] is True
+    assert detect_partial_opaque_ui(q_wv)["code"] == "partial_opaque_ui"
+
+
+def test_p2_8_observe_screen_adaptive_fallback(monkeypatch, tmp_path):
+    clean_xml = """<hierarchy>
+      <node class="android.widget.Button" text="保存" resource-id="pkg:id/save"
+            clickable="true" enabled="true" bounds="[100,200][400,300]" content-desc="" />
+    </hierarchy>"""
+    opaque_xml = """<hierarchy>
+      <node class="android.webkit.WebView" text="" content-desc=""
+            clickable="true" enabled="true" bounds="[0,0][1080,2200]" />
+    </hierarchy>"""
+
+    monkeypatch.setattr("android_autopilot.actions.save_tree_cache", lambda *_: None)
+    set_cached_window_size("OBS1", (1080, 2340))
+
+    class _Dev:
+        def __init__(self, xml: str) -> None:
+            self.xml = xml
+            self.shot_calls = 0
+
+        def dump_hierarchy(self, compressed: bool = False) -> str:
+            return self.xml
+
+        def screenshot(self):
+            self.shot_calls += 1
+            return Image.new("RGB", (1080, 2340), (240, 240, 240))
+
+    # Clean native UI -> tree only, 0 screenshots!
+    d_clean = _Dev(clean_xml)
+    r_clean = observe_screen("OBS1", d_clean, output_path=str(tmp_path / "clean.jpg"))
+    assert r_clean["mode"] == "tree"
+    assert r_clean["snapshot"] is None
+    assert d_clean.shot_calls == 0
+
+    # Empty WebView blind spot -> auto-attaches screenshot!
+    d_opaque = _Dev(opaque_xml)
+    r_opaque = observe_screen("OBS1", d_opaque, output_path=str(tmp_path / "opaque.jpg"))
+    assert r_opaque["mode"] == "tree+snap"
+    assert r_opaque["snapshot"] is not None
+    assert d_opaque.shot_calls == 1

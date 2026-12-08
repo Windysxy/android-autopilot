@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+HYBRID_VIEW_MARKERS = (
+    "webview",
+    "flutterview",
+    "reactrootview",
+    "xwalkview",
+    "geckoview",
+    "ucwebview",
+    "tbswebview",
+)
 
 
 @dataclass
@@ -31,11 +40,16 @@ class UiElement:
     editable: bool
     enabled: bool
     focused: bool
+    label: str = ""
+    label_source: str = ""  # "text" | "desc" | "child_text" | "child_desc" | "mixed" | ""
 
     def short_id(self) -> str:
         if ":id/" in self.resource_id:
             return self.resource_id.split(":id/", 1)[1]
         return self.resource_id
+
+    def display_label(self) -> str:
+        return self.label or self.text or self.content_desc or self.short_id()
 
     def format_line(self) -> str:
         parts = [f"[{self.index}]", self.role]
@@ -101,37 +115,195 @@ def infer_role(class_name: str, clickable: bool, checkable: bool, editable: bool
     return short.lower() or "view"
 
 
-def _collect_descendant_text(node: ET.Element, max_items: int = 3) -> str:
+def _collect_descendant_labels(node: ET.Element, max_items: int = 3) -> tuple[str, str, str]:
+    """Collect descendant text and content-desc separately so desc-only items never masquerade as text."""
     texts: list[str] = []
+    descs: list[str] = []
+    combined: list[str] = []
+
     for child in node.iter():
         if child is node:
             continue
         t = (child.attrib.get("text") or "").strip()
         d = (child.attrib.get("content-desc") or "").strip()
+        if t and t not in texts:
+            texts.append(t)
+        if d and d not in descs and d not in texts:
+            descs.append(d)
         label = t or d
-        if label and label not in texts:
-            texts.append(label)
-            if len(texts) >= max_items:
+        if label and label not in combined:
+            combined.append(label)
+            if len(combined) >= max_items:
                 break
-    return " · ".join(texts)
+
+    return (
+        " · ".join(texts[:max_items]),
+        " · ".join(descs[:max_items]),
+        " · ".join(combined[:max_items]),
+    )
 
 
-def parse_hierarchy_xml(
+def _rect_contains(outer: list[int], inner: list[int], margin: int = 8) -> bool:
+    return (
+        inner[0] >= outer[0] - margin
+        and inner[1] >= outer[1] - margin
+        and inner[2] <= outer[2] + margin
+        and inner[3] <= outer[3] + margin
+    )
+
+
+def _is_offscreen(bounds: list[int], screen_size: tuple[int, int]) -> bool:
+    sw, sh = screen_size
+    if sw <= 0 or sh <= 0:
+        return False
+    x1, y1, x2, y2 = bounds
+    # Completely outside viewport OR center outside visible viewport
+    if x2 <= 0 or y2 <= 0 or x1 >= sw or y1 >= sh:
+        return True
+    cx = (x1 + x2) // 2
+    cy = (y1 + y2) // 2
+    return not (0 <= cx < sw and 0 <= cy < sh)
+
+
+def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, int]]) -> set[int]:
+    """Identify nodes inside earlier sibling Fragment/overlay branches completely covered
+    by a later full-screen sibling in XML draw order.
+    """
+    occluded: set[int] = set()
+
+    # Infer reference viewport if screen_size wasn't provided
+    ref_w, ref_h = screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else (0, 0)
+    if ref_w == 0 or ref_h == 0:
+        for n in root.iter("node"):
+            b = parse_bounds(n.attrib.get("bounds", ""))
+            if b:
+                ref_w = max(ref_w, b[2])
+                ref_h = max(ref_h, b[3])
+    if ref_w <= 0 or ref_h <= 0:
+        return occluded
+
+    min_cover_w = ref_w * 0.85
+    min_cover_h = ref_h * 0.80
+
+    def _walk(parent: ET.Element) -> None:
+        children = [c for c in list(parent) if c.tag == "node"]
+        if len(children) >= 2:
+            # Scan later siblings that act as full-screen covering Fragment/overlay roots
+            for idx in range(len(children) - 1, 0, -1):
+                top_child = children[idx]
+                top_bounds = parse_bounds(top_child.attrib.get("bounds", ""))
+                if not top_bounds:
+                    continue
+                if top_child.attrib.get("enabled", "true") != "true":
+                    continue
+                if len(list(top_child)) == 0:
+                    continue
+                tw = top_bounds[2] - top_bounds[0]
+                th = top_bounds[3] - top_bounds[1]
+                if tw < min_cover_w or th < min_cover_h:
+                    continue
+                # Mark earlier sibling subtrees completely contained under `top_child`
+                for earlier in children[:idx]:
+                    eb = parse_bounds(earlier.attrib.get("bounds", ""))
+                    if eb and _rect_contains(top_bounds, eb):
+                        for desc_node in earlier.iter():
+                            occluded.add(id(desc_node))
+        for child in children:
+            if id(child) not in occluded:
+                _walk(child)
+
+    _walk(root)
+    return occluded
+
+
+def compute_tree_quality(
+    xml_content: str,
+    elements: list[UiElement],
+    screen_size: Optional[tuple[int, int]] = None,
+) -> dict[str, Any]:
+    interactive = [e for e in elements if e.clickable or e.editable or e.checkable or e.long_clickable]
+    clickable = [e for e in elements if e.clickable]
+    anonymous_clickable = [
+        e for e in clickable if not e.text and not e.content_desc and not e.label and not e.short_id()
+    ]
+    ratio = round(len(anonymous_clickable) / len(clickable), 3) if clickable else 0.0
+
+    empty_hybrid = False
+    if xml_content and xml_content.strip():
+        try:
+            root = ET.fromstring(xml_content)
+            sw, sh = screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else (0, 0)
+            if sw == 0 or sh == 0:
+                for n in root.iter("node"):
+                    b = parse_bounds(n.attrib.get("bounds", ""))
+                    if b:
+                        sw = max(sw, b[2])
+                        sh = max(sh, b[3])
+            screen_area = max(1, sw * sh)
+            for n in root.iter("node"):
+                cls = (n.attrib.get("class") or "").lower()
+                if not any(m in cls for m in HYBRID_VIEW_MARKERS):
+                    continue
+                b = parse_bounds(n.attrib.get("bounds", ""))
+                if not b:
+                    continue
+                area = (b[2] - b[0]) * (b[3] - b[1])
+                if area / screen_area < 0.40:
+                    continue
+                labeled_children = 0
+                for child in n.iter():
+                    if child is n:
+                        continue
+                    if (child.attrib.get("text") or "").strip() or (child.attrib.get("content-desc") or "").strip():
+                        labeled_children += 1
+                        if labeled_children > 1:
+                            break
+                if labeled_children <= 1:
+                    empty_hybrid = True
+                    break
+        except ET.ParseError:
+            pass
+
+    return {
+        "interactive_count": len(interactive),
+        "clickable_count": len(clickable),
+        "anonymous_clickable_count": len(anonymous_clickable),
+        "anonymous_clickable_ratio": ratio,
+        "empty_hybrid_container": empty_hybrid,
+    }
+
+
+def parse_hierarchy_with_meta(
     xml_content: str,
     interactive_only: bool = False,
     include_text: bool = True,
     max_elements: int = 200,
-) -> list[UiElement]:
+    screen_size: Optional[tuple[int, int]] = None,
+    include_offscreen: bool = False,
+    include_occluded: bool = False,
+) -> tuple[list[UiElement], dict[str, Any]]:
     if not xml_content or not xml_content.strip():
-        return []
+        return [], {"offscreen_filtered": 0, "occluded_filtered": 0}
     root = ET.fromstring(xml_content)
+    occluded_ids = set() if include_occluded else _collect_occluded_nodes(root, screen_size)
+
     elements: list[UiElement] = []
     seen_clickable_bounds: set[tuple[int, int, int, int]] = set()
+    offscreen_filtered = 0
+    occluded_filtered = 0
 
     for node in root.iter("node"):
+        if id(node) in occluded_ids:
+            occluded_filtered += 1
+            continue
+
         attrib = node.attrib
         bounds = parse_bounds(attrib.get("bounds", ""))
         if not bounds:
+            continue
+
+        if screen_size and not include_offscreen and _is_offscreen(bounds, screen_size):
+            offscreen_filtered += 1
             continue
 
         clickable = attrib.get("clickable") == "true"
@@ -144,31 +316,53 @@ def parse_hierarchy_xml(
         class_name = attrib.get("class", "")
         editable = "EditText" in class_name or attrib.get("editable") == "true"
         resource_id = attrib.get("resource-id", "")
-        text = (attrib.get("text") or "").strip()
-        content_desc = (attrib.get("content-desc") or "").strip()
+        raw_text = (attrib.get("text") or "").strip()
+        raw_desc = (attrib.get("content-desc") or "").strip()
         package = attrib.get("package", "")
 
         is_interactive = clickable or long_clickable or checkable or editable or scrollable
-        has_label = bool(text or content_desc)
+        has_own_label = bool(raw_text or raw_desc)
 
         if interactive_only and not is_interactive:
             continue
-        if not is_interactive and not (include_text and has_label):
+        if not is_interactive and not (include_text and has_own_label):
             continue
 
-        # For clickable container groups without own text, roll up child labels for readability.
-        effective_text = text
-        if clickable and not effective_text and not content_desc:
-            effective_text = _collect_descendant_text(node)
+        effective_text = raw_text
+        effective_desc = raw_desc
+        effective_label = raw_text or raw_desc
+        label_source = "text" if raw_text else ("desc" if raw_desc else "")
 
-        # Skip bare non-labeled scrollable containers unless they have an id or no better label.
-        if scrollable and not clickable and not checkable and not editable and not effective_text and not content_desc and not resource_id:
+        # Roll up child labels for clickable containers while preserving text vs content-desc fidelity!
+        if clickable and not raw_text and not raw_desc:
+            child_text, child_desc, combined = _collect_descendant_labels(node)
+            effective_label = combined
+            if child_text and child_desc:
+                effective_text = child_text
+                effective_desc = child_desc
+                label_source = "mixed"
+            elif child_text:
+                effective_text = child_text
+                label_source = "child_text"
+            elif child_desc:
+                # Never fabricate `text="..."` when the label only exists as content-desc!
+                effective_desc = child_desc
+                label_source = "child_desc"
+
+        if (
+            scrollable
+            and not clickable
+            and not checkable
+            and not editable
+            and not effective_text
+            and not effective_desc
+            and not resource_id
+        ):
             continue
 
-        # Deduplicate exact-overlapping clickable wrappers.
         bkey = (bounds[0], bounds[1], bounds[2], bounds[3])
         if clickable:
-            if bkey in seen_clickable_bounds and not resource_id and not text and not content_desc:
+            if bkey in seen_clickable_bounds and not resource_id and not raw_text and not raw_desc:
                 continue
             seen_clickable_bounds.add(bkey)
 
@@ -182,7 +376,7 @@ def parse_hierarchy_xml(
                 role=role,
                 resource_id=resource_id,
                 text=effective_text,
-                content_desc=content_desc,
+                content_desc=effective_desc,
                 package=package,
                 class_name=class_name,
                 bounds=bounds,
@@ -195,12 +389,97 @@ def parse_hierarchy_xml(
                 editable=editable,
                 enabled=enabled,
                 focused=focused,
+                label=effective_label,
+                label_source=label_source,
             )
         )
         if len(elements) >= max_elements:
             break
 
+    meta = {
+        "offscreen_filtered": offscreen_filtered,
+        "occluded_filtered": occluded_filtered,
+    }
+    return elements, meta
+
+
+def parse_hierarchy_xml(
+    xml_content: str,
+    interactive_only: bool = False,
+    include_text: bool = True,
+    max_elements: int = 200,
+    screen_size: Optional[tuple[int, int]] = None,
+    include_offscreen: bool = False,
+    include_occluded: bool = False,
+) -> list[UiElement]:
+    elements, _ = parse_hierarchy_with_meta(
+        xml_content,
+        interactive_only=interactive_only,
+        include_text=include_text,
+        max_elements=max_elements,
+        screen_size=screen_size,
+        include_offscreen=include_offscreen,
+        include_occluded=include_occluded,
+    )
     return elements
+
+
+def find_clickable_ancestor_bounds(
+    xml_content: str,
+    text: Optional[str] = None,
+    desc: Optional[str] = None,
+    label: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    contains: bool = False,
+) -> Optional[list[int]]:
+    """Find the first matching node in XML that is itself clickable or sits inside a clickable ancestor."""
+    if not xml_content or not xml_content.strip():
+        return None
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError:
+        return None
+
+    def _matches(val: str, target: str) -> bool:
+        return (target in val) if contains else (val == target)
+
+    def _node_matches(attrib: dict[str, str]) -> bool:
+        t = (attrib.get("text") or "").strip()
+        d = (attrib.get("content-desc") or "").strip()
+        rid = attrib.get("resource-id") or ""
+        if resource_id is not None:
+            if ":id/" in resource_id:
+                if rid != resource_id:
+                    return False
+            elif not rid.endswith(f":id/{resource_id}"):
+                return False
+        if label is not None:
+            if not (_matches(t, label) or _matches(d, label)):
+                return False
+        if text is not None and not _matches(t, text):
+            return False
+        if desc is not None and not _matches(d, desc):
+            return False
+        return True
+
+    def _dfs(node: ET.Element, clickable_ancestor: Optional[list[int]]) -> Optional[list[int]]:
+        if node.tag == "node":
+            b = parse_bounds(node.attrib.get("bounds", ""))
+            is_click = node.attrib.get("clickable") == "true"
+            own_clickable = b if (is_click and b) else clickable_ancestor
+            if _node_matches(node.attrib) and own_clickable is not None:
+                return own_clickable
+            next_anc = own_clickable
+        else:
+            next_anc = clickable_ancestor
+
+        for child in list(node):
+            found = _dfs(child, next_anc)
+            if found is not None:
+                return found
+        return None
+
+    return _dfs(root, None)
 
 
 def cache_path_for(serial: str) -> Path:
@@ -226,7 +505,8 @@ def load_tree_cache(serial: str) -> list[UiElement]:
     if not path.exists():
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return [UiElement(**item) for item in raw.get("elements", [])]
+    valid_fields = UiElement.__dataclass_fields__.keys()
+    return [UiElement(**{k: v for k, v in item.items() if k in valid_fields}) for item in raw.get("elements", [])]
 
 
 def find_cached_element(serial: str, index: int) -> Optional[UiElement]:
