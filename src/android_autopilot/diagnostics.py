@@ -50,8 +50,10 @@ def detect_opaque_surface(xml_content: str, interactive_count: int) -> Optional[
 
 
 def detect_partial_opaque_ui(quality: dict[str, Any]) -> Optional[dict[str, str]]:
-    """Detect localized semantic blind spots (unlabeled hybrid cards or empty WebView/Flutter containers)."""
+    """Detect localized semantic blind spots (unlabeled hybrid cards, empty WebView/Flutter, or 100% anonymous splash/canvas)."""
     clickable_count = int(quality.get("clickable_count") or 0)
+    interactive_count = int(quality.get("interactive_count") or 0)
+    anon_count = int(quality.get("anonymous_clickable_count") or 0)
     anon_ratio = float(quality.get("anonymous_clickable_ratio") or 0.0)
     empty_hybrid = bool(quality.get("empty_hybrid_container"))
 
@@ -61,11 +63,17 @@ def detect_partial_opaque_ui(quality: dict[str, Any]) -> Optional[dict[str, str]
             "message": "Large WebView/Flutter/hybrid container detected with little or no exposed semantic accessibility text.",
             "hint": "Use `aap observe` or `aap snap --som` to ground visual elements that are missing from the UI tree.",
         }
+    if clickable_count >= 1 and anon_count == clickable_count and interactive_count <= 2:
+        return {
+            "code": "partial_opaque_ui",
+            "message": f"All {clickable_count} interactive node(s) on screen are completely unlabeled (splash, overlay, or custom view).",
+            "hint": "Use `aap observe` or `aap snap` to inspect what is rendered on screen.",
+        }
     if clickable_count >= 4 and anon_ratio >= 0.5:
         pct = int(round(anon_ratio * 100))
         return {
             "code": "partial_opaque_ui",
-            "message": f"{pct}% of clickable elements ({quality.get('anonymous_clickable_count')}/{clickable_count}) have no text, content-desc, or resource-id.",
+            "message": f"{pct}% of clickable elements ({anon_count}/{clickable_count}) have no text, content-desc, or resource-id.",
             "hint": "This screen likely contains hybrid/custom-drawn cards or overlays. Use `aap observe` or `aap snap --som` for visual grounding.",
         }
     return None

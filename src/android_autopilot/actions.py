@@ -254,6 +254,9 @@ def _adb_swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int
 
 def _read_selector_info(sel: Any) -> Optional[dict[str, Any]]:
     try:
+        # Check `exists` first (~25ms) so missing selectors don't trigger u2's ~1s implicit wait on `.info`
+        if hasattr(sel, "exists") and not sel.exists:
+            return None
         info = sel.info
     except Exception:
         return None
@@ -646,17 +649,40 @@ def perform_type(
 
     ime_restored: Optional[str] = None
     used_ascii_fast_path = False
+    used_a11y_set_text = False
 
     if not use_ime and not clear and content and _SAFE_ASCII_TEXT_RE.match(content):
-        # Fast path: pure safe ASCII uses `adb shell input text` without switching system IME
+        # Fast path 1: pure safe ASCII uses `adb shell input text` without switching system IME
         escaped = content.replace(" ", "%s")
         res = run_adb(["shell", "input", "text", escaped], serial=serial, check=False)
         if res.returncode == 0 and "INJECT_EVENTS" not in (res.stderr or ""):
             used_ascii_fast_path = True
-        else:
-            record_original_ime(serial)
-            d.send_keys(content, clear=False)
-    else:
+
+    if not used_ascii_fast_path and not use_ime:
+        # Fast path 2: native Accessibility ACTION_SET_TEXT (supports Chinese/Unicode,
+        # never installs AdbKeyboard.apk, and never switches the user's system IME!)
+        target_sel = (
+            _build_selector(d, text=text or label, resource_id=resource_id)
+            if (resource_id is not None or text is not None or label is not None)
+            else None
+        )
+        for cand in [target_sel, d(focused=True)]:
+            if cand is None:
+                continue
+            try:
+                if hasattr(cand, "exists") and not cand.exists:
+                    continue
+                if clear:
+                    cand.set_text("")
+                cand.set_text(content)
+                info = _read_selector_info(cand)
+                if info is not None and content in (info.get("text") or ""):
+                    used_a11y_set_text = True
+                    break
+            except Exception:
+                continue
+
+    if not used_ascii_fast_path and not used_a11y_set_text:
         record_original_ime(serial)
         try:
             if clear:
@@ -676,6 +702,7 @@ def perform_type(
         "enter": enter,
         "focus_confirmed": focus_confirmed,
         "ascii_fast_path": used_ascii_fast_path,
+        "a11y_set_text": used_a11y_set_text,
         "ime_restored": ime_restored,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }

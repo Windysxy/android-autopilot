@@ -2,6 +2,13 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.3.1] - 2026-12-08
+
+### Fixed (Cross-App Validation on Xiaomi DeskClock, Settings, Edge, Bilibili & Play Store)
+- **Native Accessibility Unicode input (`ACTION_SET_TEXT`)**: `aap type` now prefers `set_text()` for Chinese/Unicode input before falling back to `d.send_keys()` (`AdbKeyboard.apk`), completely avoiding `INSTALL_FAILED_USER_RESTRICTED` on HyperOS/OPPO/vivo and leaving the user's system IME untouched.
+- **Eliminated ~1s missing-selector wait on `--label` / `desc` clicks**: `_read_selector_info()` now checks `sel.exists` (~25ms) before reading `sel.info`, avoiding `uiautomator2`'s ~1s implicit wait when `--label` falls through from `text` to `description` (verified on DeskClock `添加闹钟` button).
+- **100%-anonymous splash/overlay detection**: `detect_partial_opaque_ui()` now also triggers `partial_opaque_ui` when a screen exposes only 1–2 completely unlabeled interactive nodes (e.g. splash screens or full-screen custom overlays).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added (P0 / P1 / P2 Real-World One UI & Commercial App Hardening)

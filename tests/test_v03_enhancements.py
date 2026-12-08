@@ -310,3 +310,44 @@ def test_p2_8_observe_screen_adaptive_fallback(monkeypatch, tmp_path):
     assert r_opaque["mode"] == "tree+snap"
     assert r_opaque["snapshot"] is not None
     assert d_opaque.shot_calls == 1
+
+
+def test_v031_a11y_set_text_inputs_chinese_without_adb_keyboard(monkeypatch):
+    class _EditableSel:
+        exists = True
+
+        def __init__(self):
+            self._text = ""
+
+        def set_text(self, val: str):
+            self._text = val
+
+        @property
+        def info(self):
+            return {"text": self._text, "focused": True, "clickable": True, "bounds": {"left": 0, "top": 0, "right": 500, "bottom": 100}}
+
+    sel = _EditableSel()
+
+    class _Dev:
+        def __call__(self, **kwargs):
+            return sel
+
+        def send_keys(self, *args, **kwargs):
+            raise AssertionError("Should use native Accessibility set_text without AdbKeyboard!")
+
+    res = perform_type("DEV1", _Dev(), content="测试闹钟")
+    assert res["ok"] is True
+    assert res["a11y_set_text"] is True
+    assert sel._text == "测试闹钟"
+
+
+def test_v031_single_anonymous_splash_triggers_partial_opaque():
+    q = {
+        "interactive_count": 1,
+        "clickable_count": 1,
+        "anonymous_clickable_count": 1,
+        "anonymous_clickable_ratio": 1.0,
+        "empty_hybrid_container": False,
+    }
+    warn = detect_partial_opaque_ui(q)
+    assert warn is not None and warn["code"] == "partial_opaque_ui"
