@@ -14,11 +14,12 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
    - Tap directly by cached index (`aap click --index N`), universal label (`aap click --label "..."` — matches BOTH `text` and `content-desc` and prefers clickable nodes/ancestors!), `resource-id` (`aap click --id <short_id>`), `text`, or `content-desc`.
    - Use `--clickable` or `--instance N` when multiple elements share identical labels.
 2. **Inspect structured state before guessing why something failed.**
-   - Run `aap state --pkg <package>` to see top Activity, screen orientation, active notifications (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`), and recent `logcat` errors in one call.
+   - Run `aap state --pkg <package>` for a compact 3-line summary (top Activity, pixel screen size/orientation, wake state, notification/error counts; pass `--log-lines N` to include error logcat lines, or `--json` for full JSON).
+   - Run `aap notifs --pkg <package>` for compact one-line-per-notification output (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`).
 3. **Replace blind `sleep` with conditional waits.**
-   - Use `aap wait --text "..."` or `aap wait --activity MainActivity` instead of `sleep 3`.
+   - Use `aap wait --text "..."` or `aap wait --activity MainActivity --settle` instead of `sleep 3` (`--settle` / `--settle-ms` waits for hierarchy digest stability so animations finish before the next `tree`).
 4. **Use `aap snap` ONLY for visual verification or non-tree surfaces.**
-   - Visual checks (layout truncation, colors, Super Island capsule, home widgets): `aap snap` (downscaled JPEG, fast).
+   - Visual checks (layout truncation, colors, Super Island capsule, home widgets): `aap snap --preset fast` (720px/q70, or configure `AAP_SNAP_PRESET=fast` / `AAP_SNAP_MAX_WIDTH` / `AAP_SNAP_QUALITY`).
    - Hard-to-locate custom views / launcher widgets: `aap snap --som` overlays `#N` Set-of-Mark boxes directly onto the downscaled screenshot and caches those exact indices — then call `aap click --index N` with zero pixel math.
 5. **Run `aap doctor` first on a new device (and `aap prep` when suboptimal).**
    - `aap doctor` is read-only and checks host `adb`, device authorization, Android API level, lockscreen/wakefulness, OEM input-injection permission, `uiautomator2` health, and animation/stay-awake settings.
@@ -33,13 +34,15 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
 # 1. Diagnose & prepare device
 aap doctor                   # Read-only pre-flight check (host + OEM perms + optimal hints)
 aap devices
-aap prep                     # Disable animations + USB stay-awake + verify u2 & input perms
-aap prep --restore           # Restore 1.0x animations, stay-on, and original system IME
+aap prep                     # Snapshots original anim/stay-on, disables anims + USB stay-awake
+aap prep --restore           # Restores exact saved anim/stay-on snapshot + original system IME
+aap --agent-help             # Print <20-line cheat sheet for sub-agent system prompts
 
 # 2. Fast semantic UI navigation (no screenshots needed)
-aap observe                  # Adaptive: tree only on native UI; auto-attaches JPEG/SoM on blind spots
-aap tree                     # Pruned UI tree (filters off-screen & occluded stacked Fragments)
-aap tree -i                  # Interactive elements only (buttons, toggles, inputs)
+aap observe                  # Adaptive: delays 400ms on loading WebView; tree-only when text-rich
+aap observe --preset fast    # Use 720px/q70 when visual fallback triggers
+aap tree                     # Pruned UI tree (auto-retries mid-transition; filters off-screen & occluded)
+aap tree -i --settle         # Interactive elements only after brief hierarchy settle
 aap click --index 3          # Tap cached element [3] (~30-80ms)
 aap click --label "设置"     # Universal match (text OR content-desc, clickable-first!)
 aap click --text "设置" --clickable --instance 0
@@ -55,31 +58,32 @@ aap key back                 # back | home | recent | enter
 # 3. Wait & jump directly
 aap open com.example.app
 aap open "app://debug/page?tab=2"
-aap wait --activity TrafficStatsActivity --timeout 5
-aap wait --text "运行中" --timeout 5
+aap wait --activity TrafficStatsActivity --settle --timeout 5
+aap wait --text "加载中" --gone --settle-ms 300 --timeout 5
 
-# 4. Structured state & logs
-aap state --pkg com.example.app
+# 4. Compact state & logs (add global `--json` for full JSON)
+aap state --pkg com.example.app              # 3-line summary (skips logcat by default)
+aap state --pkg com.example.app --log-lines 10
 aap notifs --pkg com.example.app
 aap logcat --pkg com.example.app -n 50 -l E
 
 # 5. Visual verification & Set-of-Mark fallback
-aap snap                     # Fast 1080px JPEG screenshot
+aap snap --preset fast       # Fast 720px/q70 JPEG (or default 1080px/q80)
 aap snap --som               # Screenshot + #N bounding boxes + element legend
 
 # 6. Install APK
 aap install path/to/app-debug.apk --launch com.example.app
 
-# 7. Eliminate per-command startup latency (v0.2: batch & local Unix-socket daemon)
+# 7. Eliminate per-command startup latency (batch with built-in `sleep` & local Unix-socket daemon)
 aap daemon start             # Start persistent local daemon; all `aap` calls auto-route through it
 aap daemon status            # Inspect daemon PID, uptime, cached u2 devices
 aap daemon stop              # Stop daemon (also auto-exits after 30 min idle)
-aap batch -c 'open com.example.app; wait --activity MainActivity; click --text "设置"; wait --activity SettingsActivity; tree -i'
-aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin
+aap batch -c 'open com.example.app; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
+aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin (failed steps report top_app)
 open com.example.app
-wait --activity MainActivity --timeout 5
+wait --activity MainActivity --settle --timeout 5
 click --text "设置"
-wait --activity SettingsActivity --timeout 5
+wait --activity SettingsActivity --settle --timeout 5
 tree -i
 EOF
 ```
@@ -90,7 +94,8 @@ EOF
 - Pass `--no-daemon` (or `AAP_NO_DAEMON=1`) to bypass a running local daemon for a specific call.
 - On multi-step debugging sessions, run `aap daemon start` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**.
 - On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.
-- Pass `--json` before the subcommand (`aap --json tree`, `aap --json click --text "设置"`) for structured machine parsing.
+- Pass `--json` before the subcommand (`aap --json tree`, `aap --json state`, `aap --json notifs`) for structured machine parsing.
+- Configure global fast screenshot defaults for multi-agent setups via `AAP_SNAP_PRESET=fast`, `AAP_SNAP_MAX_WIDTH=720`, and `AAP_SNAP_QUALITY=70` (forwarded transparently through `aap daemon`).
 
 ## Troubleshooting
 

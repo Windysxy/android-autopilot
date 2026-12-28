@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import uiautomator2 as u2
 from PIL import Image, ImageDraw, ImageFont
@@ -171,10 +171,16 @@ def observe_screen(
     force_snap: bool = False,
     include_occluded: bool = False,
     timeout_scale: float = 1.0,
+    recheck_delay_ms: int = 400,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Adaptive observation: returns lightweight semantic tree only when UI semantics are
     clean, and automatically attaches a downscaled JPEG/SoM screenshot when a semantic
     blind spot (`opaque_ui_surface`, `partial_opaque_ui`, or empty tree) is detected.
+
+    When an empty tree, empty hybrid/WebView container, or mid-transition screen is seen
+    on the first dump, waits briefly (`recheck_delay_ms`) and re-dumps once before taking
+    a fallback screenshot so newly entered WebViews don't waste a screenshot on a blank load.
     """
     t0 = time.perf_counter()
     tree_res = dump_ui_tree_detailed(
@@ -188,6 +194,31 @@ def observe_screen(
     elements: list[UiElement] = tree_res["elements"]
     warnings: list[dict[str, str]] = list(tree_res["warnings"])
     warning_codes = {w.get("code") for w in warnings}
+
+    rechecked = False
+    if (
+        not force_snap
+        and recheck_delay_ms > 0
+        and (
+            len(elements) == 0
+            or bool(tree_res["quality"].get("empty_hybrid_container"))
+            or "transition_in_progress" in warning_codes
+        )
+    ):
+        sleep_fn((recheck_delay_ms / 1000.0) * max(0.5, float(timeout_scale)))
+        tree_res = dump_ui_tree_detailed(
+            serial,
+            d,
+            interactive_only=interactive_only,
+            max_elements=max_elements,
+            timeout_scale=timeout_scale,
+            include_occluded=include_occluded,
+        )
+        elements = tree_res["elements"]
+        warnings = list(tree_res["warnings"])
+        warning_codes = {w.get("code") for w in warnings}
+        rechecked = True
+
     needs_visual = force_snap or len(elements) == 0 or bool(warning_codes & {"opaque_ui_surface", "partial_opaque_ui"})
 
     snapshot_info: Optional[dict[str, Any]] = None
@@ -216,6 +247,7 @@ def observe_screen(
         "ok": True,
         "serial": serial,
         "mode": "tree+snap" if needs_visual else "tree",
+        "rechecked": rechecked,
         "count": len(elements),
         "elements": elements,
         "warnings": warnings,

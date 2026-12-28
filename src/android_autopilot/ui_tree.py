@@ -406,10 +406,14 @@ def compute_tree_quality(
 
     empty_hybrid = False
     uncovered_surface_ratio = 0.0
+    sw, sh = screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else (0, 0)
+    unique_labels: set[str] = set()
+    parsed_xml = False
+
     if xml_content and xml_content.strip():
         try:
             root = ET.fromstring(xml_content)
-            sw, sh = screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else (0, 0)
+            parsed_xml = True
             if sw == 0 or sh == 0:
                 for n in root.iter("node"):
                     b = parse_bounds(n.attrib.get("bounds", ""))
@@ -430,16 +434,26 @@ def compute_tree_quality(
                 b = parse_bounds(n.attrib.get("bounds", ""))
                 if not b:
                     continue
+                if sw > 0 and sh > 0 and _is_offscreen(b, (sw, sh)):
+                    continue
                 area_ratio = ((b[2] - b[0]) * (b[3] - b[1])) / screen_area
                 cls = (n.attrib.get("class") or "").lower()
                 if area_ratio >= 0.45 and any(m in cls for m in HYBRID_VIEW_MARKERS):
                     surface_nodes.append((n, b))
                     continue
 
-                has_label = bool((n.attrib.get("text") or "").strip() or (n.attrib.get("content-desc") or "").strip())
+                raw_t = (n.attrib.get("text") or "").strip()
+                raw_d = (n.attrib.get("content-desc") or "").strip()
+                has_label = bool(raw_t or raw_d)
                 is_leaf = len(list(n)) == 0
                 if has_label and not (is_leaf and area_ratio >= 0.45):
                     semantic_cells.update(_grid_cells(b, sw, sh))
+                    pkg = n.attrib.get("package") or ""
+                    if pkg != "com.android.systemui":
+                        if raw_t:
+                            unique_labels.add(raw_t)
+                        elif raw_d:
+                            unique_labels.add(raw_d)
 
             for surf_node, sb in surface_nodes:
                 # If the hybrid container itself exposes real labeled children (e.g. accessible WebView DOM),
@@ -472,11 +486,31 @@ def compute_tree_quality(
         except ET.ParseError:
             pass
 
+    if not parsed_xml:
+        for e in elements:
+            if e.package != "com.android.systemui":
+                lbl = (e.text or e.content_desc or "").strip()
+                if lbl:
+                    unique_labels.add(lbl)
+
+    small_anon_count = 0
+    if sw > 0 and sh > 0:
+        screen_area = float(sw * sh)
+        short_side = float(min(sw, sh))
+        for e in anonymous_clickable:
+            ew = max(0, e.bounds[2] - e.bounds[0])
+            eh = max(0, e.bounds[3] - e.bounds[1])
+            if ((ew * eh) / screen_area) <= 0.025 and ew <= short_side * 0.22 and eh <= short_side * 0.22:
+                small_anon_count += 1
+
     return {
         "interactive_count": len(interactive),
         "clickable_count": len(clickable),
         "anonymous_clickable_count": len(anonymous_clickable),
         "anonymous_clickable_ratio": ratio,
+        "small_anonymous_clickable_count": small_anon_count,
+        "large_anonymous_clickable_count": len(anonymous_clickable) - small_anon_count,
+        "labeled_text_count": len(unique_labels),
         "empty_hybrid_container": empty_hybrid,
         "uncovered_surface_ratio": uncovered_surface_ratio,
     }

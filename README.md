@@ -98,15 +98,15 @@ ln -s /path/to/android-autopilot/skills/android-ai-friendly ~/.gemini/config/ski
 
 ## 核心功能
 
-- **精简界面树 + 盲区自动补图（`aap tree` / `aap observe`）**：把屏幕控件过滤成 1–3 KB 的纯文本发给 AI，自动剔除滑出屏幕外或被上层页面遮挡的旧控件，避免 AI 点错看不见的按钮。用 `aap observe` 时，如果页面控件文字清晰就只返回文本；一旦检测到大量没写文案的卡片、或者空的 WebView/Flutter 区域，会自动附带一张带编号的压缩截图。
+- **精简界面树 + 盲区自动补图（`aap tree` / `aap observe`）**：把屏幕控件过滤成 1–3 KB 的纯文本发给 AI，自动剔除滑出屏幕外或被上层页面遮挡的旧控件，页面刚切换还没滑完时会自动短等重抓，避免抓到只剩状态栏的半成品树。用 `aap observe` 时，如果页面控件文字清晰就只返回文本；刚切进 WebView 还在加载白屏时会延迟 400ms 再复查一次，确认是真的盲区才附带编号截图；页面已有充足可读文字、仅少数小图标缺标签时也不再反复强制截屏。
 - **更稳的点击、输入和滚动（`click` / `type` / `swipe` / `scroll-to`）**：支持按编号、按文字或无障碍描述（`--label`）、按控件 ID（`--id`）点击；遇到同名按钮可以用 `--clickable` 和 `--instance N` 明确指定点哪一个。滑动和滚动支持限定在某个局部滚轮或列表容器里操作。输入英文走免切换输入法的快路径，输入中文时会自动记住手机原来的输入法，测试完可以随时还原。
-- **按条件等待，不再盲猜 `sleep`（`aap wait`）**：可以一直轮询等到某个页面（Activity）打开，或者某个文字出现/消失再继续下一步，避免等太久拖慢速度、或者等太短导致下一步报错。
+- **按条件等待，不再盲猜 `sleep`（`aap wait`）**：可以一直轮询等到某个页面（Activity）打开，或者某个文字出现/消失再继续下一步；加上 `--settle` 或 `--settle-ms 300` 后，会在条件满足后继续确认界面结构已静止再返回，防止紧接着抓树时页面还在动画半程。
 - **卡顿手机和慢动画自适应（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击之前会短暂确认按钮位置已经停稳（防止页面刚弹出来还在缩放或滑动时点偏）；输入前会确认输入框拿到焦点；长列表滚动触底会自动停下，不用傻等滑满次数。流畅设备几乎不增加耗时，遇到老机器或慢速模拟器加上 `--slow` 会自动放宽等待窗口。
-- **后台常驻与批量执行（`aap daemon` + `aap batch`）**：支持把多条指令打包在一次进程里连续跑完（`aap batch`），也可以用 `aap daemon start` 在后台起一个常驻服务；开启后，平时敲的任何单条 `aap` 命令都会自动复用这条热连接，5 步操作的耗时从 4.92 秒压到 **1.56 秒**。
-- **轻量截图与编号点击（`aap snap --som`）**：真的需要看视觉样式或操作非标准控件时，自动把超高分辨率截图压成几十 KB 的 JPEG；加上 `--som` 会在可点击元素上画好 `#1`、`#2` 编号框，AI 直接说点几号就行。
-- **一键获取系统状态与日志（`aap state` / `notifs` / `logcat`）**：一条命令返回当前前台页面、真实物理分辨率（自动修正旋转和部分机型逻辑分辨率偏差）、屏幕方向、指定 App 的通知内容（兼容 Android 16+ 实时进度通知）以及最近的报错日志。
+- **后台常驻与批量执行（`aap daemon` + `aap batch`）**：支持把多条指令打包在一次进程里连续跑完（`aap batch`，内置轻量 `sleep <秒数>` 步骤，某步失败中断时顺带回传当前前台页面，省去回查），也可以用 `aap daemon start` 在后台起一个常驻服务；开启后，平时敲的任何单条 `aap` 命令都会自动复用这条热连接，5 步操作的耗时从 4.92 秒压到 **1.56 秒**。
+- **轻量截图与编号点击（`aap snap --som`）**：真的需要看视觉样式或操作非标准控件时，自动把超高分辨率截图压成几十 KB 的 JPEG；加上 `--som` 会在可点击元素上画好 `#1`、`#2` 编号框，AI 直接说点几号就行。支持 `--preset fast`（`720px / quality=70`）及环境变量 `AAP_SNAP_PRESET` / `AAP_SNAP_MAX_WIDTH` / `AAP_SNAP_QUALITY`，方便多模态子 Agent 进一步节省读图开销。
+- **一键获取系统状态与日志（`aap state` / `notifs` / `logcat`）**：默认输出 3 行精简文本摘要（机型/系统/亮屏、前台页面、真实物理分辨率与方向、通知/报错计数，默认不拉 `logcat` 噪音，需看报错时传 `--log-lines N`）；加上 `--json` 输出完整结构化 JSON。通知解析兼容 Android 16+ 实时进度通知。
 - **环境体检与故障提示（`aap doctor`）**：只读检查 `adb`、设备授权、是否锁屏息屏、动画倍速和厂商点击权限（针对小米、OPPO、vivo、华为给出具体设置路径）；遇到游戏自绘界面、系统禁止截屏（`FLAG_SECURE`）、非公开页面无法直接打开等情况，会直接给出可读的报错原因。
-- **测试机一键准备与恢复（`aap prep`）**：测试前一键关掉系统过渡动画、保持插线常亮不锁屏并检查点击权限；测试完用 `aap prep --restore` 恢复原样。
+- **测试机一键准备与恢复（`aap prep`）**：测试前自动记录手机原有的动画倍速、充电不锁屏设置和默认输入法，再临时关掉过渡动画并保持插线常亮；测试完执行 `aap prep --restore` 会按保存的快照精准还原，不会误清用户原本打开的开发者选项设置。
 
 ---
 
@@ -141,25 +141,55 @@ aap scroll-to --label "高级设置" --container-id list --click
 aap --slow click --text "应用"
 aap --slow type "Display" --id search_action_bar
 
-# 8. 按条件等待页面或文字出现
-aap wait --activity MainActivity --timeout 5
+# 8. 按条件等待页面或文字出现（加 --settle 会等转场动画停稳再返回）
+aap wait --activity MainActivity --settle --timeout 5
 aap wait --text "运行中" --timeout 5
 
-# 9. 查看当前页面、通知与近期报错日志
+# 9. 查看当前页面摘要、通知与近期报错日志（默认精简文本，加 --json 输出完整 JSON）
 aap state --pkg com.example.app
+aap state --pkg com.example.app --log-lines 10
+aap notifs --pkg com.example.app
 
-# 10. 需要看画面时再截图（--som 会自动画上编号框）
-aap snap
+# 10. 需要看画面时再截图（--som 会自动画上编号框；--preset fast 输出 720px/q70 省 Token 图）
+aap snap --preset fast
 aap snap --som
 
-# 11. 提速玩法：单次批量执行，或开启后台常驻守护进程
-aap batch -c 'open com.example.app; wait --activity MainActivity; click --text "设置"; tree -i'
+# 11. 提速玩法：单次批量执行（内置 sleep），或开启后台常驻守护进程
+aap batch -c 'open com.example.app; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
 aap daemon start   # 开启后，所有普通单条 aap 命令自动复用后台连接
 aap daemon status
 aap daemon stop
 
-# 12. 测完把手机动画和输入法恢复原样
+# 12. 测完把手机动画、充电不锁屏和输入法按原值恢复
 aap prep --restore
+```
+
+---
+
+## 给多 Agent / 子 Agent 的精简速查表
+
+在「主 Agent 规划 + 快速子 Agent 执行」的架构里，把下面不到 20 行的速查表直接放进子 Agent 的系统提示词（或直接运行 `aap --agent-help` 导出），子 Agent 不用再花好几轮跑 `--help` 查参数，拿起来就能干活：
+
+```text
+# Android Autopilot (aap) — Compact Agent Cheat Sheet
+Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
+Inspect:
+  tree [-i] [--max N] [--settle|--settle-ms MS] [--include-occluded] [--include-offscreen]
+  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--force-snap]
+  state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
+  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [-o PATH]
+Act:
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [-c] [--clickable] [--instance I] [--long]
+  type "TEXT" [--index N|--id ID|--label L] [--clear] [--enter] [--restore-ime]
+  swipe (up|down|left|right) [--id ID|--index N] | swipe --from X1,Y1 --to X2,Y2 [--duration-ms MS]
+  scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--container-id ID] [--click]
+  key (back|home|recent|enter|wakeup|sleep|del) | open (PKG | PKG/.Activity | scheme://...)
+Wait & Batch:
+  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG) [--gone] [--settle|--settle-ms MS] [--timeout S]
+  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error]  (-f file or stdin lines/JSON; built-in `sleep <sec>`)
+Setup & Speed:
+  doctor | devices | prep [--restore] | daemon (start|status|stop)
+Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70
 ```
 
 ---

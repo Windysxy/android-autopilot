@@ -153,6 +153,8 @@ def get_logcat(
     lines: int = 40,
     level: str = "E",
 ) -> list[str]:
+    if lines <= 0:
+        return []
     pid: Optional[str] = None
     if package:
         pid_res = run_adb(["shell", "pidof", package], serial=serial, check=False)
@@ -169,6 +171,87 @@ def get_logcat(
     if package and not pid:
         out_lines = [ln for ln in out_lines if package in ln]
     return out_lines[-lines:]
+
+
+def format_top_app(top_app: Optional[dict[str, str]]) -> str:
+    if not top_app:
+        return ""
+    pkg = (top_app.get("package") or "").strip()
+    act = (top_app.get("activity") or "").strip()
+    if pkg and act:
+        if act.startswith(pkg + "."):
+            return f"{pkg}/{act[len(pkg):]}"
+        return f"{pkg}/{act}"
+    return pkg or act
+
+
+def _compact_str(value: Optional[str], max_len: int) -> str:
+    clean = " ".join((value or "").split())
+    if len(clean) > max_len:
+        return clean[: max_len - 3] + "..."
+    return clean
+
+
+def format_state_summary(
+    state: dict[str, Any],
+    include_notifications: bool = True,
+    requested_log_lines: int = 0,
+) -> str:
+    model = state.get("model") or state.get("serial") or "unknown"
+    ver = state.get("android_version") or "?"
+    sdk = state.get("sdk") or "?"
+    wake = state.get("wakefulness") or "Unknown"
+    size = state.get("screen_size") or [0, 0]
+    orient = state.get("orientation") or "unknown"
+    elapsed = state.get("elapsed_ms", 0)
+
+    top_str = format_top_app(state.get("top_app")) or "(unknown)"
+    lines = [
+        f"Device: {model} (Android {ver} API {sdk}, wake={wake}) | {size[0]}x{size[1]} {orient} ({elapsed} ms)",
+        f"Top: {top_str}",
+    ]
+
+    if include_notifications:
+        notif_count = len(state.get("notifications") or [])
+        notif_part = f"Notifs: {notif_count}" + (" (`aap notifs`)" if notif_count > 0 else "")
+    else:
+        notif_part = "Notifs: skipped"
+
+    errors = state.get("recent_errors") or []
+    if requested_log_lines > 0:
+        err_part = f"Errors: {len(errors)} (limit={requested_log_lines})"
+    else:
+        err_part = "Errors: skipped (`--log-lines N`)"
+
+    lines.append(f"{notif_part} | {err_part}")
+    if requested_log_lines > 0 and errors:
+        for err_line in errors:
+            lines.append(f"  {err_line}")
+    return "\n".join(lines)
+
+
+def format_notifications_text(records: list[dict[str, Any]], package: Optional[str] = None) -> str:
+    if not records:
+        return f"No active notifications for {package}." if package else "No active notifications."
+    header = f"# {len(records)} active notification(s)" + (f" ({package})" if package else "")
+    lines = [header]
+    for idx, rec in enumerate(records, start=1):
+        head = f"[{idx}] {rec.get('package') or '?'}"
+        parts = [head]
+        if rec.get("title"):
+            parts.append(f'title="{_compact_str(rec["title"], 80)}"')
+        if rec.get("text"):
+            parts.append(f'text="{_compact_str(rec["text"], 140)}"')
+        if rec.get("sub_text"):
+            parts.append(f'sub="{_compact_str(rec["sub_text"], 60)}"')
+        if rec.get("short_critical_text"):
+            parts.append(f'short="{_compact_str(rec["short_critical_text"], 40)}"')
+        if rec.get("promoted_requested"):
+            parts.append("promoted")
+        if rec.get("flags"):
+            parts.append(f"flags={rec['flags']}")
+        lines.append(" | ".join(parts))
+    return "\n".join(lines)
 
 
 def inspect_device_state(
@@ -200,6 +283,11 @@ def inspect_device_state(
     w, h = get_screen_size(serial, d=d)
     target_pkg = package or current.get("package") or None
 
+    recent_errors = (
+        get_logcat(serial, package=target_pkg, lines=log_lines, level="E")
+        if log_lines > 0
+        else []
+    )
     state: dict[str, Any] = {
         "ok": True,
         "serial": serial,
@@ -210,7 +298,7 @@ def inspect_device_state(
         "screen_size": [w, h],
         "orientation": "landscape" if w > h else "portrait",
         "top_app": current,
-        "recent_errors": get_logcat(serial, package=target_pkg, lines=log_lines, level="E"),
+        "recent_errors": recent_errors,
     }
     if include_notifications:
         state["notifications"] = get_notifications(serial, package=target_pkg)

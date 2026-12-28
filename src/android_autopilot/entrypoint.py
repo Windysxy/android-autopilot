@@ -44,7 +44,7 @@ def _should_use_daemon(argv: list[str]) -> bool:
         return False
     if "--no-daemon" in argv or os.environ.get("AAP_NO_DAEMON") == "1":
         return False
-    if any(flag in argv for flag in ("-h", "--help", "-v", "--version")):
+    if any(flag in argv for flag in ("-h", "--help", "-v", "--version", "--agent-help")):
         return False
     cmd = _first_command(argv)
     if not cmd or cmd == "daemon":
@@ -64,6 +64,9 @@ def _try_daemon_exec(argv: list[str]) -> int | None:
             "ANDROID_SERIAL": os.environ.get("ANDROID_SERIAL"),
             "AAP_SERIAL": os.environ.get("AAP_SERIAL"),
             "AAP_TIMEOUT_SCALE": os.environ.get("AAP_TIMEOUT_SCALE"),
+            "AAP_SNAP_PRESET": os.environ.get("AAP_SNAP_PRESET"),
+            "AAP_SNAP_MAX_WIDTH": os.environ.get("AAP_SNAP_MAX_WIDTH"),
+            "AAP_SNAP_QUALITY": os.environ.get("AAP_SNAP_QUALITY"),
         },
         "cwd": os.getcwd(),
     }

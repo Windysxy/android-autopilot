@@ -2,6 +2,16 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.3.3] - 2026-12-28
+
+### Added & Improved (P0–P2 Multi-Agent Real-Device Optimizations)
+- **P0-1 Compact text output for `aap state` & `aap notifs`**: Both commands now respect the global `--json` flag. In default text mode, `aap state` prints a 3-line summary (device/wake/screen size, foreground package/activity, notification & error counts) and defaults `--log-lines` to `0` (skipping `adb logcat` unless `--log-lines N` is passed; `--json` keeps default `15` for backward compatibility). Fixed `get_logcat(..., lines=0)` returning all lines due to `[-0:]` slicing. `aap notifs` now emits one compact line per notification in text mode.
+- **P0-2 Snapshot-based `aap prep --restore`**: `aap prep` now records per-serial original values of `window_animation_scale`, `transition_animation_scale`, `animator_duration_scale`, and `stay_on_while_plugged_in` before modifying them (without overwriting existing snapshots on repeated `prep` calls). `aap prep --restore` restores exact saved values (including bitmask values like `3` or `7` for Developer Options stay-awake) and clears the snapshot on success, falling back to `1.0` / `false` only when no snapshot exists.
+- **P1-3 Transition settling (`--settle` / `--settle-ms`) & mid-transition `tree` protection**: Added `--settle` (~250ms) and `--settle-ms <ms>` to `aap wait` and `aap tree` using consecutive `_hierarchy_digest` stability checks so callers don't receive half-animated screens. `dump_ui_tree_detailed` now excludes `com.android.systemui` status-bar nodes when detecting mid-transition off-screen dumps, retries up to 3 times briefly, and emits `[WARN] transition_in_progress` if the screen is still mid-slide.
+- **P1-4 Smarter `aap observe` for loading WebViews & text-rich icon screens**: `observe_screen` now waits briefly (`--recheck-ms`, default 400ms) and re-dumps once when hitting an empty tree, empty hybrid/WebView container, or mid-transition state before taking a fallback screenshot—preventing wasted blank-screen captures. `compute_tree_quality` + `detect_partial_opaque_ui` now count non-SystemUI readable text labels and small icon dimensions, downgrading text-rich pages that only have a few small unlabeled icon buttons to `unlabeled_icons_only` instead of forcing repeated visual fallbacks.
+- **P2-5 `aap batch` `sleep` docs & failure `top_app` context**: Documented the built-in `sleep <seconds>` step with examples in `aap batch --help`, and attached current foreground `top_app` automatically on failed batch steps (both JSON and text output) to eliminate follow-up state queries.
+- **P2-6 Fast screenshot presets & official `--agent-help` cheat sheet**: Added `--preset fast|standard` (`fast` = 720px / quality 70) plus `AAP_SNAP_PRESET`, `AAP_SNAP_MAX_WIDTH`, and `AAP_SNAP_QUALITY` env vars to `snap` and `observe` (forwarded transparently through `aap daemon`). Added `aap --agent-help` printing a compact (<20-line) command cheat sheet ready for multi-agent system prompts (also published in `README.md`).
+
 ## [0.3.2] - 2026-12-08
 
 ### Fixed & Generalized (Deep Multi-Step Validation & Zero-Overfit Structural Hardening)

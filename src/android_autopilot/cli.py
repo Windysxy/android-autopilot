@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -20,7 +21,104 @@ from .actions import (
     wait_for_condition,
 )
 from .device import connect_u2, list_devices, resolve_serial, run_adb
-from .inspect import get_logcat, get_notifications, inspect_device_state
+from .inspect import (
+    format_notifications_text,
+    format_state_summary,
+    format_top_app,
+    get_logcat,
+    get_notifications,
+    inspect_device_state,
+)
+
+SNAP_PRESETS: dict[str, tuple[int, int]] = {
+    "fast": (720, 70),
+}
+
+AGENT_CHEAT_SHEET = """# Android Autopilot (aap) — Compact Agent Cheat Sheet
+Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
+Inspect:
+  tree [-i] [--max N] [--settle|--settle-ms MS] [--include-occluded] [--include-offscreen]
+  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--force-snap]
+  state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
+  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [-o PATH]
+Act:
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [-c] [--clickable] [--instance I] [--long]
+  type "TEXT" [--index N|--id ID|--label L] [--clear] [--enter] [--restore-ime]
+  swipe (up|down|left|right) [--id ID|--index N] | swipe --from X1,Y1 --to X2,Y2 [--duration-ms MS]
+  scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--container-id ID] [--click]
+  key (back|home|recent|enter|wakeup|sleep|del) | open (PKG | PKG/.Activity | scheme://...)
+Wait & Batch:
+  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG) [--gone] [--settle|--settle-ms MS] [--timeout S]
+  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error]  (-f file or stdin lines/JSON; built-in `sleep <sec>`)
+Setup & Speed:
+  doctor | devices | prep [--restore] | daemon (start|status|stop)
+Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70"""
+
+
+def _parse_optional_env_int(name: str) -> Optional[int]:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise click.BadParameter(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+def _resolve_snap_options(
+    max_width: Optional[int],
+    quality: Optional[int],
+    preset: Optional[str],
+    default_width: int,
+    default_quality: int,
+) -> tuple[int, int]:
+    """Resolve effective screenshot `(max_width, quality)`.
+
+    Precedence: CLI `--max-width`/`--quality` > CLI `--preset` >
+    `AAP_SNAP_MAX_WIDTH`/`AAP_SNAP_QUALITY` > `AAP_SNAP_PRESET` > command defaults.
+    """
+    eff_w, eff_q = default_width, default_quality
+
+    env_preset = (os.environ.get("AAP_SNAP_PRESET") or "").strip().lower()
+    if env_preset:
+        if env_preset == "standard":
+            eff_w, eff_q = default_width, default_quality
+        elif env_preset in SNAP_PRESETS:
+            eff_w, eff_q = SNAP_PRESETS[env_preset]
+        else:
+            raise click.BadParameter(
+                f"Environment variable AAP_SNAP_PRESET must be 'standard' or 'fast', got {env_preset!r}"
+            )
+
+    env_w = _parse_optional_env_int("AAP_SNAP_MAX_WIDTH")
+    env_q = _parse_optional_env_int("AAP_SNAP_QUALITY")
+    if env_w is not None:
+        eff_w = env_w
+    if env_q is not None:
+        eff_q = env_q
+
+    if preset is not None:
+        p = preset.strip().lower()
+        if p == "standard":
+            eff_w, eff_q = default_width, default_quality
+        elif p in SNAP_PRESETS:
+            eff_w, eff_q = SNAP_PRESETS[p]
+
+    if max_width is not None:
+        eff_w = max_width
+    if quality is not None:
+        eff_q = quality
+
+    eff_w = max(0, eff_w)
+    eff_q = max(1, min(95, eff_q))
+    return eff_w, eff_q
+
+
+def _print_agent_help(ctx: click.Context, param: click.Parameter, value: bool) -> None:
+    if not value or ctx.resilient_parsing:
+        return
+    click.echo(AGENT_CHEAT_SHEET)
+    ctx.exit(0)
 
 
 def _emit(data: Any, as_json: bool, text_fallback: Optional[str] = None) -> None:
@@ -53,6 +151,14 @@ pass_state = click.make_pass_decorator(ContextState)
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(__version__, "-v", "--version")
+@click.option(
+    "--agent-help",
+    is_flag=True,
+    is_eager=True,
+    expose_value=False,
+    callback=_print_agent_help,
+    help="Print a compact (<20-line) command cheat sheet for AI agent system prompts and exit.",
+)
 @click.option("-s", "--serial", envvar="ANDROID_SERIAL", default=None, help="Target ADB device serial.")
 @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
 @click.option(
@@ -132,10 +238,10 @@ def doctor(state: ContextState) -> None:
 @cli.command()
 @click.option("--no-animations/--keep-animations", default=True, help="Disable system animations for faster UI transitions.")
 @click.option("--stay-awake/--no-stay-awake", default=True, help="Keep screen awake while connected via USB.")
-@click.option("--restore", is_flag=True, help="Restore 1.0x animations, default stay-on, and original system IME.")
+@click.option("--restore", is_flag=True, help="Restore pre-prep animations & stay-on from saved snapshot (fallback: 1.0x / false) and original system IME.")
 @pass_state
 def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bool) -> None:
-    """Prepare a test device (or `--restore` animations and original IME after testing)."""
+    """Prepare a test device (or `--restore` saved animations, stay-on, and original IME after testing)."""
     from .setup_device import prepare_device
 
     if restore:
@@ -144,7 +250,27 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bo
     else:
         serial, d = connect_u2(state.serial)
         res = prepare_device(serial, d, disable_animations=no_animations, stay_awake=stay_awake, restore=False)
-    _emit(res, state.as_json)
+
+    if state.as_json:
+        _emit(res, True)
+    else:
+        mode = res.get("mode", "prep")
+        status = "OK" if res["ok"] else "FAILED"
+        extra = ""
+        if mode == "restore":
+            extra = " (from snapshot)" if res.get("restored_from_snapshot") else " (defaults)"
+        lines = [f"Prep [{mode}] {status}{extra} ({res['elapsed_ms']} ms)"]
+        for k, v in res.get("checks", {}).items():
+            if isinstance(v, dict):
+                detail = "ok" if v.get("ok") else f"failed: {v.get('error', '')}"
+                if v.get("elapsed_ms") is not None:
+                    detail += f" ({v['elapsed_ms']} ms)"
+                lines.append(f"  {k}: {detail}")
+                if v.get("hint"):
+                    lines.append(f"    -> {v['hint']}")
+            else:
+                lines.append(f"  {k}: {v}")
+        click.echo("\n".join(lines))
     if not res["ok"]:
         sys.exit(1)
 
@@ -155,6 +281,8 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bo
 @click.option("--compressed", is_flag=True, help="Use compressed UI hierarchy dump.")
 @click.option("--include-occluded", is_flag=True, help="Include nodes from lower stacked Fragments/overlays.")
 @click.option("--include-offscreen", is_flag=True, help="Include nodes whose bounds lie outside the screen viewport.")
+@click.option("--settle", is_flag=True, help="Wait for UI hierarchy to settle (250ms quiet window) before dumping.")
+@click.option("--settle-ms", type=int, default=0, help="Custom quiet settle window in milliseconds before dumping.")
 @pass_state
 def tree(
     state: ContextState,
@@ -163,10 +291,13 @@ def tree(
     compressed: bool,
     include_occluded: bool,
     include_offscreen: bool,
+    settle: bool,
+    settle_ms: int,
 ) -> None:
     """Dump pruned semantic UI tree and cache element indices for instant `click --index`."""
     t0 = time.perf_counter()
     serial, d = connect_u2(state.serial)
+    eff_settle_ms = settle_ms if settle_ms > 0 else (250 if settle else 0)
     res = dump_ui_tree_detailed(
         serial,
         d,
@@ -176,6 +307,7 @@ def tree(
         timeout_scale=state.timeout_scale,
         include_offscreen=include_offscreen,
         include_occluded=include_occluded,
+        settle_ms=eff_settle_ms,
     )
     elements = res["elements"]
     warnings = res["warnings"]
@@ -421,6 +553,8 @@ def scroll_to_cmd(
 @click.option("--pkg", "package", default=None, help="Wait for top package substring.")
 @click.option("--exact", is_flag=True, help="Require exact match for --text / --desc / --label.")
 @click.option("--gone", is_flag=True, help="Wait until the UI element disappears.")
+@click.option("--settle", is_flag=True, help="After matching, wait for UI hierarchy digest to stabilize (~250ms) so transition animations finish.")
+@click.option("--settle-ms", type=int, default=None, help="Custom post-match hierarchy stabilization window in milliseconds.")
 @click.option("--timeout", type=float, default=10.0, show_default=True, help="Max wait seconds.")
 @pass_state
 def wait(
@@ -433,10 +567,13 @@ def wait(
     package: Optional[str],
     exact: bool,
     gone: bool,
+    settle: bool,
+    settle_ms: Optional[int],
     timeout: float,
 ) -> None:
     """Poll until a UI element or activity condition is met (replaces blind sleep)."""
-    if any(v is not None for v in (text, resource_id, desc, label)):
+    needs_u2 = any(v is not None for v in (text, resource_id, desc, label)) or settle or (settle_ms is not None and settle_ms > 0)
+    if needs_u2:
         serial, d = connect_u2(state.serial)
     else:
         serial = resolve_serial(state.serial)
@@ -454,8 +591,13 @@ def wait(
         gone=gone,
         timeout=timeout,
         timeout_scale=state.timeout_scale,
+        settle=settle,
+        settle_ms=settle_ms,
     )
-    _emit(res, state.as_json, f"Condition matched in {res['elapsed_ms']} ms")
+    settle_note = ""
+    if "settled" in res:
+        settle_note = " (settled)" if res["settled"] else " (settle cap reached)"
+    _emit(res, state.as_json, f"Condition matched in {res['elapsed_ms']} ms{settle_note}")
 
 
 @cli.command()
@@ -480,8 +622,24 @@ def open_cmd(state: ContextState, target: str) -> None:
 
 @cli.command()
 @click.option("--out", "-o", "output_path", default=None, help="Output image file path (defaults to temp JPEG).")
-@click.option("--max-width", type=int, default=1080, show_default=True, help="Downscale max width in pixels (0 = native).")
-@click.option("--quality", type=int, default=80, show_default=True, help="JPEG quality (1-95).")
+@click.option(
+    "--preset",
+    type=click.Choice(["standard", "fast"], case_sensitive=False),
+    default=None,
+    help="Size/quality preset: standard (1080px/q80) or fast (720px/q70). Env: AAP_SNAP_PRESET.",
+)
+@click.option(
+    "--max-width",
+    type=int,
+    default=None,
+    help="Downscale max width in pixels (0 = native; default 1080, env AAP_SNAP_MAX_WIDTH).",
+)
+@click.option(
+    "--quality",
+    type=int,
+    default=None,
+    help="JPEG quality 1-95 (default 80, env AAP_SNAP_QUALITY).",
+)
 @click.option("--som", is_flag=True, help="Overlay Set-of-Mark numbered bounding boxes and print element legend.")
 @click.option("--include-occluded", is_flag=True, help="Include occluded lower-Fragment elements in SoM boxes.")
 @click.option("--include-disabled", is_flag=True, help="Include disabled (`enabled=false`) elements in SoM boxes.")
@@ -489,8 +647,9 @@ def open_cmd(state: ContextState, target: str) -> None:
 def snap(
     state: ContextState,
     output_path: Optional[str],
-    max_width: int,
-    quality: int,
+    preset: Optional[str],
+    max_width: Optional[int],
+    quality: Optional[int],
     som: bool,
     include_occluded: bool,
     include_disabled: bool,
@@ -498,13 +657,20 @@ def snap(
     """Capture a fast downscaled screenshot (optionally with Set-of-Mark #N boxes)."""
     from .vision import capture_snapshot
 
+    eff_width, eff_quality = _resolve_snap_options(
+        max_width=max_width,
+        quality=quality,
+        preset=preset,
+        default_width=1080,
+        default_quality=80,
+    )
     serial, d = connect_u2(state.serial)
     res = capture_snapshot(
         serial,
         d,
         output_path=output_path,
-        max_width=max_width,
-        quality=quality,
+        max_width=eff_width,
+        quality=eff_quality,
         som=som,
         include_occluded=include_occluded,
         include_disabled=include_disabled,
@@ -532,26 +698,58 @@ def snap(
 @click.option("--interactive-only/--all-nodes", "-i", default=True, show_default=True, help="Emit interactive nodes only (default) or all labeled nodes.")
 @click.option("--max", "max_elements", default=150, show_default=True, help="Maximum elements to emit.")
 @click.option("--out", "-o", "output_path", default=None, help="Optional output JPEG path when visual fallback triggers.")
-@click.option("--max-width", type=int, default=1080, show_default=True, help="Downscale width when visual fallback triggers.")
-@click.option("--quality", type=int, default=75, show_default=True, help="JPEG quality when visual fallback triggers.")
+@click.option(
+    "--preset",
+    type=click.Choice(["standard", "fast"], case_sensitive=False),
+    default=None,
+    help="Fallback screenshot preset: standard (1080px/q75) or fast (720px/q70). Env: AAP_SNAP_PRESET.",
+)
+@click.option(
+    "--max-width",
+    type=int,
+    default=None,
+    help="Downscale width when visual fallback triggers (default 1080, env AAP_SNAP_MAX_WIDTH).",
+)
+@click.option(
+    "--quality",
+    type=int,
+    default=None,
+    help="JPEG quality when visual fallback triggers (default 75, env AAP_SNAP_QUALITY).",
+)
 @click.option("--som/--no-som", default=True, show_default=True, help="Overlay Set-of-Mark boxes when visual fallback triggers.")
 @click.option("--force-snap", is_flag=True, help="Always attach a screenshot alongside the semantic tree.")
 @click.option("--include-occluded", is_flag=True, help="Include occluded lower-Fragment elements.")
+@click.option(
+    "--recheck-ms",
+    type=int,
+    default=400,
+    show_default=True,
+    help="Delay before re-checking an empty/loading hybrid tree before taking a fallback screenshot (0 disables).",
+)
 @pass_state
 def observe(
     state: ContextState,
     interactive_only: bool,
     max_elements: int,
     output_path: Optional[str],
-    max_width: int,
-    quality: int,
+    preset: Optional[str],
+    max_width: Optional[int],
+    quality: Optional[int],
     som: bool,
     force_snap: bool,
     include_occluded: bool,
+    recheck_ms: int,
 ) -> None:
     """Adaptive observation: returns lightweight tree when semantics are clear, auto-attaches JPEG/SoM on blind spots."""
     from .vision import observe_screen
 
+    eff_width, eff_quality = _resolve_snap_options(
+        max_width=max_width,
+        quality=quality,
+        preset=preset,
+        default_width=1080,
+        default_quality=75,
+    )
     serial, d = connect_u2(state.serial)
     res = observe_screen(
         serial,
@@ -559,12 +757,13 @@ def observe(
         interactive_only=interactive_only,
         max_elements=max_elements,
         output_path=output_path,
-        max_width=max_width,
-        quality=quality,
+        max_width=eff_width,
+        quality=eff_quality,
         som=som,
         force_snap=force_snap,
         include_occluded=include_occluded,
         timeout_scale=state.timeout_scale,
+        recheck_delay_ms=recheck_ms,
     )
     elements = res.pop("elements")
     if state.as_json:
@@ -572,7 +771,8 @@ def observe(
         _emit(res, True)
         return
 
-    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms)"]
+    recheck_tag = " [rechecked]" if res.get("rechecked") else ""
+    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms){recheck_tag}"]
     for warn in res["warnings"]:
         lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn['hint']}")
     if res["snapshot"]:
@@ -588,19 +788,34 @@ def observe(
 @cli.command(name="state")
 @click.option("--pkg", "package", default=None, help="Filter notifications & error logs by package name.")
 @click.option("--no-notifs", is_flag=True, help="Skip notification dump for extra speed.")
-@click.option("--log-lines", type=int, default=15, show_default=True)
+@click.option(
+    "--log-lines",
+    type=int,
+    default=None,
+    help="Recent error logcat lines to include (default: 0 in text mode, 15 with --json).",
+)
 @pass_state
-def state_cmd(state: ContextState, package: Optional[str], no_notifs: bool, log_lines: int) -> None:
-    """Inspect structured device state: top activity, pixel screen size, orientation, notifications, recent errors."""
+def state_cmd(state: ContextState, package: Optional[str], no_notifs: bool, log_lines: Optional[int]) -> None:
+    """Inspect device state: top activity, pixel screen size, orientation, wake state, notifications, recent errors."""
+    eff_log_lines = log_lines if log_lines is not None else (15 if state.as_json else 0)
     serial = resolve_serial(state.serial)
     res = inspect_device_state(
         serial,
         None,
         package=package,
         include_notifications=not no_notifs,
-        log_lines=log_lines,
+        log_lines=eff_log_lines,
     )
-    _emit(res, True)
+    if state.as_json:
+        _emit(res, True)
+        return
+    click.echo(
+        format_state_summary(
+            res,
+            include_notifications=not no_notifs,
+            requested_log_lines=eff_log_lines,
+        )
+    )
 
 
 @cli.command()
@@ -625,7 +840,10 @@ def notifs(state: ContextState, package: Optional[str]) -> None:
     """Inspect active notifications (including Android 16+ shortCriticalText & PROMOTED_ONGOING flags)."""
     serial = resolve_serial(state.serial)
     records = get_notifications(serial, package=package)
-    _emit({"ok": True, "serial": serial, "count": len(records), "notifications": records}, True)
+    if state.as_json:
+        _emit({"ok": True, "serial": serial, "count": len(records), "notifications": records}, True)
+        return
+    click.echo(format_notifications_text(records, package=package))
 
 
 @cli.command()
@@ -663,7 +881,17 @@ def batch_cmd(
     file_path: Optional[str],
     continue_on_error: bool,
 ) -> None:
-    """Execute multiple aap steps in a single process reusing one uiautomator2 connection."""
+    """Execute multiple aap steps in a single process reusing one uiautomator2 connection.
+
+    Built-in step: `sleep <seconds>` pauses inline without spawning an extra turn.
+    When a step fails, the current foreground `top_app` is reported automatically.
+
+    \b
+    Examples:
+      aap batch -c 'open com.example.app; sleep 0.3; wait --activity MainActivity --settle; tree -i'
+      aap batch -c '[{"cmd": "open", "target": "com.example.app"}, {"cmd": "sleep", "seconds": 0.5}, {"cmd": "tree", "interactive_only": true}]'
+      aap batch - < steps.txt
+    """
     from .batch import parse_batch_steps, run_batch
 
     resolved_file = file_path or script_file
@@ -696,6 +924,10 @@ def batch_cmd(
                     lines.append(f"    {ln}")
             if r.get("error"):
                 lines.append(f"    Error: {r['error']}")
+            if r.get("top_app"):
+                top_str = format_top_app(r["top_app"])
+                if top_str:
+                    lines.append(f"    Top app: {top_str}")
         click.echo("\n".join(lines))
     if not res["ok"]:
         sys.exit(1)

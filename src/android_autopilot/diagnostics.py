@@ -50,12 +50,20 @@ def detect_opaque_surface(xml_content: str, interactive_count: int) -> Optional[
 
 
 def detect_partial_opaque_ui(quality: dict[str, Any]) -> Optional[dict[str, str]]:
-    """Detect localized semantic blind spots (unlabeled hybrid cards, empty WebView/Flutter, or 100% anonymous splash/canvas)."""
+    """Detect localized semantic blind spots (unlabeled hybrid cards, empty WebView/Flutter, or 100% anonymous splash/canvas).
+
+    When a rendered page already exposes rich readable semantic text (`labeled_text_count >= 6`)
+    and only a few small icon buttons lack text/desc/id, downgrades to `unlabeled_icons_only`
+    so `aap observe` does not repeatedly force visual screenshot fallbacks.
+    """
     clickable_count = int(quality.get("clickable_count") or 0)
     interactive_count = int(quality.get("interactive_count") or 0)
     anon_count = int(quality.get("anonymous_clickable_count") or 0)
     anon_ratio = float(quality.get("anonymous_clickable_ratio") or 0.0)
     empty_hybrid = bool(quality.get("empty_hybrid_container"))
+    labeled_text_count = int(quality.get("labeled_text_count") or 0)
+    small_anon_count = int(quality.get("small_anonymous_clickable_count") or 0)
+    large_anon_count = int(quality.get("large_anonymous_clickable_count", max(0, anon_count - small_anon_count)))
 
     if empty_hybrid:
         return {
@@ -64,12 +72,24 @@ def detect_partial_opaque_ui(quality: dict[str, Any]) -> Optional[dict[str, str]
             "hint": "Use `aap observe` or `aap snap --som` to ground visual elements that are missing from the UI tree.",
         }
     if clickable_count >= 1 and anon_count == clickable_count and interactive_count <= 2:
+        if labeled_text_count >= 6 and large_anon_count == 0 and small_anon_count == anon_count:
+            return {
+                "code": "unlabeled_icons_only",
+                "message": f"Page exposes {labeled_text_count} readable text labels; {anon_count}/{clickable_count} clickable controls are small unlabeled icons.",
+                "hint": "Text is readable via `aap tree` or `aap observe --all-nodes`; use `aap snap --som` only if you need to tap an unlabeled icon.",
+            }
         return {
             "code": "partial_opaque_ui",
             "message": f"All {clickable_count} interactive node(s) on screen are completely unlabeled (splash, overlay, or custom view).",
             "hint": "Use `aap observe` or `aap snap` to inspect what is rendered on screen.",
         }
     if clickable_count >= 4 and anon_ratio >= 0.5:
+        if labeled_text_count >= 6 and large_anon_count <= 2 and small_anon_count >= anon_count * 0.7:
+            return {
+                "code": "unlabeled_icons_only",
+                "message": f"Page exposes {labeled_text_count} readable text labels; {anon_count}/{clickable_count} clickable controls are small unlabeled icons.",
+                "hint": "Text is readable via `aap tree` or `aap observe --all-nodes`; use `aap snap --som` only if you need to tap an unlabeled icon.",
+            }
         pct = int(round(anon_ratio * 100))
         return {
             "code": "partial_opaque_ui",

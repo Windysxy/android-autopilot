@@ -191,7 +191,14 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
     from .device import invalidate_u2
 
     saved_env: dict[str, Optional[str]] = {}
-    for k in ("ANDROID_SERIAL", "AAP_SERIAL", "AAP_TIMEOUT_SCALE"):
+    for k in (
+        "ANDROID_SERIAL",
+        "AAP_SERIAL",
+        "AAP_TIMEOUT_SCALE",
+        "AAP_SNAP_PRESET",
+        "AAP_SNAP_MAX_WIDTH",
+        "AAP_SNAP_QUALITY",
+    ):
         saved_env[k] = os.environ.get(k)
         val = env_overrides.get(k)
         if val is None:

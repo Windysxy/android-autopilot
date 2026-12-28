@@ -45,6 +45,11 @@ _FLAG_ALIASES = {
     "package": "--pkg",
     "output_path": "--out",
     "max_width": "--max-width",
+    "quality": "--quality",
+    "preset": "--preset",
+    "recheck_ms": "--recheck-ms",
+    "settle": "--settle",
+    "settle_ms": "--settle-ms",
     "no_notifs": "--no-notifs",
     "log_lines": "--log-lines",
 }
@@ -172,6 +177,20 @@ def parse_batch_steps(
     return steps
 
 
+def _safe_top_app(serial: Optional[str]) -> Optional[dict[str, str]]:
+    if not serial:
+        return None
+    try:
+        from .inspect import get_top_activity
+
+        top = get_top_activity(serial)
+        if top and (top.get("package") or top.get("activity")):
+            return top
+    except Exception:
+        pass
+    return None
+
+
 def run_batch(
     cli_group: click.Group,
     steps: list[list[str]],
@@ -179,6 +198,7 @@ def run_batch(
     timeout_scale: float = 1.0,
     continue_on_error: bool = False,
     step_json: bool = False,
+    capture_top_app_on_error: bool = True,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
     if not steps:
@@ -201,6 +221,7 @@ def run_batch(
     results: list[dict[str, Any]] = []
     passed = 0
     overall_ok = True
+    failed_top_app: Optional[dict[str, str]] = None
 
     for idx, tokens in enumerate(steps, start=1):
         cmd_name = tokens[0]
@@ -286,6 +307,12 @@ def run_batch(
         elif err_buf.getvalue().strip():
             entry["stderr"] = err_buf.getvalue().strip()
 
+        if not step_ok and capture_top_app_on_error and cmd_name != "devices":
+            top_app = _safe_top_app(resolved_serial)
+            if top_app:
+                entry["top_app"] = top_app
+                failed_top_app = top_app
+
         results.append(entry)
         if step_ok:
             passed += 1
@@ -294,7 +321,7 @@ def run_batch(
             if not continue_on_error:
                 break
 
-    return {
+    payload: dict[str, Any] = {
         "ok": overall_ok,
         "serial": resolved_serial,
         "steps_total": len(steps),
@@ -302,3 +329,6 @@ def run_batch(
         "elapsed_ms": round((time.perf_counter() - t_total) * 1000, 1),
         "results": results,
     }
+    if not overall_ok and failed_top_app:
+        payload["top_app"] = failed_top_app
+    return payload

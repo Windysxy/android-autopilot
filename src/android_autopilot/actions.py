@@ -32,6 +32,7 @@ from .ui_tree import (
 )
 
 _SAFE_ASCII_TEXT_RE = re.compile(r"^[A-Za-z0-9 ._,:@/+-]+$")
+_SYSTEM_BAR_PACKAGES = frozenset({"com.android.systemui"})
 
 
 def _clamp_scale(timeout_scale: float) -> float:
@@ -48,19 +49,26 @@ def dump_ui_tree_detailed(
     retries: int = 1,
     include_offscreen: bool = False,
     include_occluded: bool = False,
+    settle_ms: int = 0,
 ) -> dict[str, Any]:
     scale = _clamp_scale(timeout_scale)
     screen_size = get_cached_window_size(serial, d)
+    if settle_ms > 0:
+        _wait_hierarchy_settled(d, settle_ms=settle_ms, timeout_scale=scale)
+
     last_exc: Optional[Exception] = None
     xml_content = ""
     elements: list[UiElement] = []
     meta: dict[str, Any] = {"offscreen_filtered": 0, "occluded_filtered": 0}
 
-    # Up to `retries + 1` attempts for transient RPC drops, plus up to 2 quick
-    # settle retries when a freshly transitioning activity is still mostly off-screen.
-    max_slide_retries = 2
+    # Up to `retries + 1` attempts for transient RPC drops, plus up to 3 quick
+    # settle retries when a freshly transitioning activity is still mostly off-screen
+    # (ignoring SystemUI status/nav bar nodes that are always on-screen).
+    max_slide_retries = 3
     slide_attempts = 0
     attempt = 0
+    mid_transition = False
+    app_elements_count = 0
 
     while True:
         try:
@@ -87,22 +95,40 @@ def dump_ui_tree_detailed(
             include_occluded=include_occluded,
         )
 
-        # If page is mid-slide-in (most nodes outside screen viewport), wait briefly & re-dump
+        # If page is mid-slide-in (many offscreen nodes & few/no non-SystemUI visible nodes),
+        # wait briefly & re-dump so callers don't receive a half-rendered status-bar-only tree.
         offscreen = int(meta.get("offscreen_filtered") or 0)
-        if (
+        app_elements_count = sum(1 for e in elements if e.package not in _SYSTEM_BAR_PACKAGES)
+        mid_transition = bool(
             screen_size
             and not include_offscreen
-            and offscreen >= max(3, len(elements) * 2)
-            and slide_attempts < max_slide_retries
-        ):
+            and offscreen >= 3
+            and (app_elements_count <= 2 or offscreen >= max(3, app_elements_count * 2))
+        )
+        if mid_transition and slide_attempts < max_slide_retries:
             slide_attempts += 1
-            time.sleep(0.16 * scale)
+            time.sleep(0.18 * scale)
             continue
         break
+
+    meta["app_elements_count"] = app_elements_count
+    meta["slide_retries"] = slide_attempts
+    meta["transition_in_progress"] = mid_transition
 
     save_tree_cache(serial, elements)
     quality = compute_tree_quality(xml_content, elements, screen_size=screen_size)
     warnings: list[dict[str, str]] = []
+    if mid_transition:
+        warnings.append(
+            {
+                "code": "transition_in_progress",
+                "message": (
+                    f"Screen appears to be mid-transition ({meta.get('offscreen_filtered', 0)} off-screen "
+                    f"nodes filtered, only {app_elements_count} non-SystemUI visible element(s))."
+                ),
+                "hint": "Wait briefly or pass `--settle` to `aap wait` / `aap tree`, then re-run `aap tree`.",
+            }
+        )
     opaque = detect_opaque_surface(xml_content, int(quality["interactive_count"]))
     if opaque:
         warnings.append(opaque)
@@ -489,6 +515,51 @@ def _hierarchy_digest(d: Any) -> Optional[str]:
     if not xml:
         return None
     return hashlib.sha1(xml.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _wait_hierarchy_settled(
+    d: Any,
+    settle_ms: int,
+    timeout_scale: float = 1.0,
+    max_wait: Optional[float] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.perf_counter,
+) -> tuple[bool, float]:
+    """Wait until consecutive `_hierarchy_digest` samples stay unchanged for `settle_ms`.
+
+    Handles activity/dialog transition animations without oversleeping on static screens,
+    and exits cleanly at `max_wait` if a live animation (e.g. timer/video progress) never stops.
+    """
+    scale = _clamp_scale(timeout_scale)
+    target_quiet = max(0.05, (settle_ms / 1000.0) * scale)
+    t0 = clock_fn()
+    if d is None:
+        sleep_fn(target_quiet)
+        return True, round((clock_fn() - t0) * 1000, 1)
+
+    step = min(target_quiet, max(0.08, target_quiet / 2.0))
+    cap = max_wait if max_wait is not None else max(target_quiet * 4.0, 1.5 * scale)
+    deadline = t0 + cap
+    prev_digest = _hierarchy_digest(d)
+    stable_since = clock_fn()
+
+    while clock_fn() < deadline:
+        remaining_quiet = target_quiet - (clock_fn() - stable_since)
+        if remaining_quiet <= 1e-6:
+            return True, round((clock_fn() - t0) * 1000, 1)
+        remaining_cap = deadline - clock_fn()
+        if remaining_cap <= 1e-6:
+            break
+        sleep_fn(min(step, remaining_quiet, remaining_cap))
+        curr_digest = _hierarchy_digest(d)
+        if curr_digest is not None and curr_digest == prev_digest:
+            if (clock_fn() - stable_since) >= target_quiet - 1e-6:
+                return True, round((clock_fn() - t0) * 1000, 1)
+        else:
+            prev_digest = curr_digest
+            stable_since = clock_fn()
+
+    return False, round((clock_fn() - t0) * 1000, 1)
 
 
 def perform_click(
@@ -981,8 +1052,12 @@ def wait_for_condition(
     timeout: float = 10.0,
     poll_interval: float = 0.15,
     timeout_scale: float = 1.0,
+    settle: bool = False,
+    settle_ms: Optional[int] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.perf_counter,
 ) -> dict[str, Any]:
-    t0 = time.perf_counter()
+    t0 = clock_fn()
     scale = _clamp_scale(timeout_scale)
     effective_timeout = timeout * scale
     deadline = t0 + effective_timeout
@@ -995,6 +1070,7 @@ def wait_for_condition(
         if has_ui_sel and d is not None
         else []
     )
+    eff_settle_ms = settle_ms if (settle_ms is not None and settle_ms > 0) else (250 if settle else 0)
 
     while True:
         matched = True
@@ -1013,21 +1089,36 @@ def wait_for_condition(
                 matched = False
 
         if matched:
-            return {
+            settled: Optional[bool] = None
+            settle_elapsed_ms: Optional[float] = None
+            if eff_settle_ms > 0:
+                settled, settle_elapsed_ms = _wait_hierarchy_settled(
+                    d,
+                    settle_ms=eff_settle_ms,
+                    timeout_scale=scale,
+                    sleep_fn=sleep_fn,
+                    clock_fn=clock_fn,
+                )
+            res: dict[str, Any] = {
                 "ok": True,
                 "matched": True,
                 "gone": gone,
-                "current_app": current_app or get_top_activity(serial),
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "current_app": get_top_activity(serial) if eff_settle_ms > 0 else (current_app or get_top_activity(serial)),
+                "elapsed_ms": round((clock_fn() - t0) * 1000, 1),
             }
+            if eff_settle_ms > 0:
+                res["settled"] = settled
+                res["settle_ms"] = eff_settle_ms
+                res["settle_elapsed_ms"] = settle_elapsed_ms
+            return res
 
-        if time.perf_counter() >= deadline:
+        if clock_fn() >= deadline:
             raise RuntimeError(
                 f"Timed out after {effective_timeout:.1f}s waiting for condition "
                 f"(text={text!r}, desc={desc!r}, label={label!r}, id={resource_id!r}, "
                 f"activity={activity!r}, pkg={package!r}, gone={gone})"
             )
-        time.sleep(poll_interval)
+        sleep_fn(poll_interval)
 
 
 def open_target(serial: str, d: "u2.Device", target: str) -> dict[str, Any]:
