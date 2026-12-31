@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_IDLE_TIMEOUT = 1800  # 30 minutes
+_EXCLUDED_ENV_KEYS = frozenset({"AAP_DAEMON_SOCKET", "AAP_NO_DAEMON"})
 
 
 def default_socket_path() -> str:
@@ -89,6 +90,8 @@ def daemon_status(socket_path: Optional[str] = None) -> dict[str, Any]:
             "idle_timeout_sec": res.get("idle_timeout_sec"),
             "requests_served": res.get("requests_served"),
             "cached_devices": res.get("cached_devices", []),
+            "streams": res.get("streams", {}),
+            "recordings": res.get("recordings", {}),
         }
     except Exception as exc:
         return {"ok": True, "running": False, "socket": path, "stale_error": str(exc)}
@@ -134,18 +137,43 @@ def start_daemon(
     socket_path: Optional[str] = None,
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
     foreground: bool = False,
+    stream: bool = False,
+    stream_serial: Optional[str] = None,
+    stream_max_size: int = 540,
+    stream_fps: int = 15,
 ) -> dict[str, Any]:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("`aap daemon` requires Unix domain sockets (macOS/Linux). Use `aap batch` on Windows.")
 
     path = socket_path or default_socket_path()
     if is_daemon_running(path):
+        stream_res: Optional[dict[str, Any]] = None
+        if stream:
+            stream_res = send_daemon_request(
+                {
+                    "action": "stream_start",
+                    "serial": stream_serial,
+                    "max_size": stream_max_size,
+                    "fps": stream_fps,
+                },
+                socket_path=path,
+                timeout=15.0,
+            )
         st = daemon_status(path)
         st["already_running"] = True
+        if stream_res is not None:
+            st["stream"] = stream_res
         return st
 
     if foreground:
-        serve_daemon(socket_path=path, idle_timeout=idle_timeout)
+        serve_daemon(
+            socket_path=path,
+            idle_timeout=idle_timeout,
+            stream=stream,
+            stream_serial=stream_serial,
+            stream_max_size=stream_max_size,
+            stream_fps=stream_fps,
+        )
         return {"ok": True, "running": False, "socket": path}
 
     # Clean any dead stale socket before spawning
@@ -164,6 +192,10 @@ def start_daemon(
         "--idle-timeout",
         str(idle_timeout),
     ]
+    if stream:
+        cmd.extend(["--stream", "--stream-max-size", str(stream_max_size), "--stream-fps", str(stream_fps)])
+        if stream_serial:
+            cmd.extend(["--stream-serial", stream_serial])
     subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -184,28 +216,29 @@ def start_daemon(
     raise RuntimeError(f"Daemon failed to start within 5s (socket={path}).")
 
 
+def _is_forwarded_env_key(key: str) -> bool:
+    if key in _EXCLUDED_ENV_KEYS:
+        return False
+    return key == "ANDROID_SERIAL" or key.startswith("AAP_")
+
+
 def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], cwd: Optional[str]) -> dict[str, Any]:
     import click
 
     from .cli import cli
     from .device import invalidate_u2
 
+    managed_keys: set[str] = {k for k in os.environ if _is_forwarded_env_key(k)}
+    managed_keys.update(k for k in env_overrides if _is_forwarded_env_key(k))
+
     saved_env: dict[str, Optional[str]] = {}
-    for k in (
-        "ANDROID_SERIAL",
-        "AAP_SERIAL",
-        "AAP_TIMEOUT_SCALE",
-        "AAP_DUMP_TIMEOUT",
-        "AAP_SNAP_PRESET",
-        "AAP_SNAP_MAX_WIDTH",
-        "AAP_SNAP_QUALITY",
-    ):
+    for k in managed_keys:
         saved_env[k] = os.environ.get(k)
         val = env_overrides.get(k)
         if val is None:
             os.environ.pop(k, None)
         else:
-            os.environ[k] = val
+            os.environ[k] = str(val)
 
     prev_cwd = os.getcwd()
     if cwd and os.path.isdir(cwd):
@@ -259,7 +292,15 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
     }
 
 
-def serve_daemon(socket_path: Optional[str] = None, idle_timeout: int = DEFAULT_IDLE_TIMEOUT) -> None:
+def serve_daemon(
+    socket_path: Optional[str] = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+    *,
+    stream: bool = False,
+    stream_serial: Optional[str] = None,
+    stream_max_size: int = 540,
+    stream_fps: int = 15,
+) -> None:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("Unix domain sockets are not supported on this platform.")
 
@@ -271,11 +312,22 @@ def serve_daemon(socket_path: Optional[str] = None, idle_timeout: int = DEFAULT_
 
     # Pre-import heavy modules once at daemon boot so client requests incur 0 import overhead
     from . import actions, cli, device  # noqa: F401
+    from .stream import get_record_manager, get_stream_manager
 
     try:
         import uiautomator2  # noqa: F401
     except Exception:
         pass
+
+    stream_mgr = get_stream_manager()
+    record_mgr = get_record_manager()
+
+    if stream:
+        try:
+            target_serial = stream_serial or device.resolve_serial(None)
+            stream_mgr.start_stream(target_serial, max_size=stream_max_size, fps=stream_fps)
+        except Exception:
+            pass
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(path)
@@ -324,8 +376,38 @@ def serve_daemon(socket_path: Optional[str] = None, idle_timeout: int = DEFAULT_
                         "idle_timeout_sec": idle_timeout,
                         "requests_served": requests_served,
                         "cached_devices": device.cached_u2_serials(),
+                        "streams": stream_mgr.status().get("streams", {}),
+                        "recordings": record_mgr.status().get("recordings", {}),
                     }
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif action == "stream_start":
+                    try:
+                        s_serial = req.get("serial") or device.resolve_serial(None)
+                        resp = stream_mgr.start_stream(
+                            s_serial,
+                            max_size=int(req.get("max_size") or 540),
+                            fps=int(req.get("fps") or 15),
+                        )
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                elif action == "stream_stop":
+                    try:
+                        s_serial = req.get("serial")
+                        if req.get("all") or not s_serial:
+                            stream_mgr.stop_all()
+                            resp = {"ok": True, "stopped_all": True}
+                        else:
+                            resp = stream_mgr.stop_stream(str(s_serial))
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                elif action == "stream_status":
+                    try:
+                        resp = stream_mgr.status(req.get("serial"))
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 elif action == "shutdown":
                     resp = {"ok": True, "pid": os.getpid()}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -343,6 +425,14 @@ def serve_daemon(socket_path: Optional[str] = None, idle_timeout: int = DEFAULT_
                     resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Unknown daemon action: {action}\n"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
     finally:
+        try:
+            record_mgr.stop_all()
+        except Exception:
+            pass
+        try:
+            stream_mgr.stop_all()
+        except Exception:
+            pass
         try:
             device.restore_all_recorded_imes()
         except Exception:
@@ -362,8 +452,19 @@ def _cli_entry() -> None:
     parser = argparse.ArgumentParser(description="android-autopilot Unix socket daemon")
     parser.add_argument("--socket", default=default_socket_path())
     parser.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT)
+    parser.add_argument("--stream", action="store_true", default=False)
+    parser.add_argument("--stream-serial", default=None)
+    parser.add_argument("--stream-max-size", type=int, default=540)
+    parser.add_argument("--stream-fps", type=int, default=15)
     args = parser.parse_args()
-    serve_daemon(socket_path=args.socket, idle_timeout=args.idle_timeout)
+    serve_daemon(
+        socket_path=args.socket,
+        idle_timeout=args.idle_timeout,
+        stream=args.stream,
+        stream_serial=args.stream_serial,
+        stream_max_size=args.stream_max_size,
+        stream_fps=args.stream_fps,
+    )
 
 
 if __name__ == "__main__":

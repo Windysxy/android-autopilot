@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     import uiautomator2 as u2
 
-from .device import get_cached_u2, get_cached_window_size, run_adb, set_cached_window_size
+from .device import get_cached_u2, get_cached_window_size, run_adb, set_cached_fg_app, set_cached_window_size
 
 NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^:]+:\s+pkg=([^\s]+).*?flags=([^\s)]+)")
 RESUMED_ACTIVITY_RE = re.compile(
@@ -82,7 +82,13 @@ def get_top_activity(serial: str) -> dict[str, str]:
             pkg, act = m.group(1), m.group(2)
             if act.startswith("."):
                 act = pkg + act
+            set_cached_fg_app(serial, pkg)
             return {"package": pkg, "activity": act}
+
+    if res.returncode != 0:
+        err_low = (res.stderr or "").lower()
+        if any(tok in err_low for tok in ("not found", "offline", "cannot connect", "daemon", "operation not permitted")):
+            return {"package": "", "activity": ""}
 
     win = run_adb(
         ["shell", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4"],
@@ -95,6 +101,7 @@ def get_top_activity(serial: str) -> dict[str, str]:
             pkg, act = m.group(1), m.group(2)
             if act.startswith("."):
                 act = pkg + act
+            set_cached_fg_app(serial, pkg)
             return {"package": pkg, "activity": act}
     return {"package": "", "activity": ""}
 

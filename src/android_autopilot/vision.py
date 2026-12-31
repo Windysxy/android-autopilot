@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import collections
+import hashlib
 import inspect
 import io
+import json
 import tempfile
 import time
 from pathlib import Path
@@ -13,9 +16,14 @@ if TYPE_CHECKING:
     import uiautomator2 as u2
 
 from .actions import dump_ui_tree_detailed
-from .device import capture_screencap_adb
+from .device import capture_screencap_adb, get_cached_fg_app, get_cached_window_size
 from .diagnostics import is_solid_black_image
+from .stream import FrameData, get_stream_manager
 from .ui_tree import HierarchyTimeoutError, UiElement
+from .visual_ops import compute_mad, crop_roi, frame_fingerprint
+
+_REF_META_CACHE: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+_REF_META_MAX = 64
 
 PALETTE = [
     (239, 68, 68),   # red
@@ -104,6 +112,104 @@ def _call_dump_ui_tree_detailed(
     return dump_ui_tree_detailed(serial, d, **kwargs)
 
 
+def _ref_meta_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / "android-autopilot-refs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _ref_meta_key(path_str: str) -> str:
+    resolved = str(Path(path_str).expanduser().resolve())
+    return hashlib.sha1(resolved.encode("utf-8")).hexdigest()
+
+
+def save_ref_meta(
+    path_str: str,
+    *,
+    screen_size: Optional[tuple[int, int]] = None,
+    output_size: Optional[tuple[int, int]] = None,
+    fg_app: Optional[str] = None,
+    frame_id: Optional[str] = None,
+    serial: Optional[str] = None,
+) -> dict[str, Any]:
+    """Store lightweight screenshot metadata in a dedicated temp cache (no sidecars in output dirs)."""
+    resolved = str(Path(path_str).expanduser().resolve())
+    meta: dict[str, Any] = {
+        "path": resolved,
+        "screen_size": [int(screen_size[0]), int(screen_size[1])] if screen_size else None,
+        "output_size": [int(output_size[0]), int(output_size[1])] if output_size else None,
+        "fg_app": fg_app or None,
+        "frame_id": frame_id or None,
+        "serial": serial or None,
+        "timestamp": time.time(),
+    }
+    key = _ref_meta_key(resolved)
+    _REF_META_CACHE[key] = meta
+    _REF_META_CACHE.move_to_end(key)
+    while len(_REF_META_CACHE) > _REF_META_MAX:
+        _REF_META_CACHE.popitem(last=False)
+    try:
+        (_ref_meta_dir() / f"{key}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return meta
+
+
+def load_ref_meta(path_str: str) -> Optional[dict[str, Any]]:
+    """Retrieve cached metadata (`screen_size`, `fg_app`, `frame_id`) for a saved snapshot path."""
+    resolved = str(Path(path_str).expanduser().resolve())
+    key = _ref_meta_key(resolved)
+    cached = _REF_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    meta_file = _ref_meta_dir() / f"{key}.json"
+    if not meta_file.is_file():
+        return None
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _REF_META_CACHE[key] = data
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_pil_image(
+    img: Image.Image,
+    output_path: str,
+    *,
+    max_width: int = 540,
+    quality: int = 60,
+    screen_size: Optional[tuple[int, int]] = None,
+    fg_app: Optional[str] = None,
+    frame_id: Optional[str] = None,
+    serial: Optional[str] = None,
+) -> tuple[str, tuple[int, int]]:
+    """Downscale (if larger than `max_width`), save PIL image, and persist ref metadata."""
+    dest = Path(output_path).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    to_save = img
+    if max_width > 0 and img.width > max_width:
+        ratio = max_width / float(img.width)
+        new_h = max(1, int(round(img.height * ratio)))
+        to_save = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+    if dest.suffix.lower() == ".png":
+        to_save.save(dest, format="PNG", optimize=True)
+    else:
+        to_save.convert("RGB").save(dest, format="JPEG", quality=max(1, min(95, int(quality))), optimize=True)
+    eff_screen = screen_size or img.size
+    save_ref_meta(
+        str(dest),
+        screen_size=(int(eff_screen[0]), int(eff_screen[1])),
+        output_size=(to_save.width, to_save.height),
+        fg_app=fg_app,
+        frame_id=frame_id,
+        serial=serial,
+    )
+    return str(dest), (to_save.width, to_save.height)
+
+
 def _capture_pil_image(serial: str, d: Any) -> tuple[Image.Image, str]:
     """Capture a PIL Image using lightweight ADB screencap (when `d is None`) or u2 with ADB fallback."""
     if d is None:
@@ -124,6 +230,57 @@ def _capture_pil_image(serial: str, d: Any) -> tuple[Image.Image, str]:
         return img, "adb_screencap"
 
 
+def capture_fresh_frame(
+    serial: str,
+    d: Any = None,
+    *,
+    prefer_stream: bool = True,
+    max_age_ms: float = 1500.0,
+) -> tuple[Image.Image, str, Optional[tuple[int, int]], Optional[str], Optional[str], Optional[FrameData]]:
+    """Capture a fresh frame, preferring active daemon `FrameSlot` over ADB/u2 screencap."""
+    if prefer_stream and serial:
+        slot = get_stream_manager().get_slot(serial)
+        if slot is not None:
+            frame = slot.get_latest(max_age_ms=max_age_ms)
+            if frame is not None:
+                img = frame.to_pil()
+                screen_size = frame.screen_size or get_cached_window_size(serial, d) or img.size
+                return img, "stream_slot", screen_size, frame.frame_id, frame.fg_pkg, frame
+
+    img, backend = _capture_pil_image(serial, d)
+    return img, backend, img.size, None, None, None
+
+
+def load_guard_reference(guard_ref: str) -> dict[str, Any]:
+    """Resolve a `--guard-ref` token from either in-memory `FrameSlot` (`frame_id`) or an image file path."""
+    hit = get_stream_manager().get_frame_by_id(guard_ref)
+    if hit is not None:
+        _, frame = hit
+        return {
+            "img": frame.to_pil(),
+            "screen_size": frame.screen_size,
+            "fg_app": frame.fg_pkg,
+            "source": "frame_id",
+            "frame_id": frame.frame_id,
+        }
+
+    path = Path(guard_ref).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Guard reference not found as frame_id or file path: {guard_ref!r}")
+    img = Image.open(path)
+    img.load()
+    meta = load_ref_meta(str(path)) or {}
+    raw_sz = meta.get("screen_size")
+    screen_size = (int(raw_sz[0]), int(raw_sz[1])) if isinstance(raw_sz, list) and len(raw_sz) == 2 else None
+    return {
+        "img": img,
+        "screen_size": screen_size,
+        "fg_app": meta.get("fg_app"),
+        "source": "file_path",
+        "frame_id": meta.get("frame_id"),
+    }
+
+
 def _hierarchy_timeout_warning(timeout: float) -> dict[str, str]:
     return {
         "code": "hierarchy_timeout",
@@ -134,6 +291,38 @@ def _hierarchy_timeout_warning(timeout: float) -> dict[str, str]:
         ),
         "hint": "Use `aap click --xy X,Y` or `aap type --xy X,Y` with coordinates from the attached screenshot.",
     }
+
+
+def _resolve_fresh_fg_app(
+    serial: str,
+    *,
+    explicit_fg: Optional[str] = None,
+    elements: Optional[list[UiElement]] = None,
+    frame_data: Optional[FrameData] = None,
+) -> Optional[str]:
+    """Resolve current foreground package cleanly (elements -> cached -> lightweight get_top_activity -> frame_data)."""
+    if explicit_fg:
+        return explicit_fg
+    if elements:
+        for e in elements:
+            if e.package and e.package != "com.android.systemui":
+                return e.package
+    cached = get_cached_fg_app(serial) if serial else None
+    if cached:
+        return cached
+    if serial:
+        try:
+            from .inspect import get_top_activity
+
+            top = get_top_activity(serial)
+            pkg = (top.get("package") or "").strip()
+            if pkg:
+                return pkg
+        except Exception:
+            pass
+    if frame_data is not None and frame_data.fg_pkg:
+        return frame_data.fg_pkg
+    return None
 
 
 def capture_snapshot(
@@ -148,18 +337,19 @@ def capture_snapshot(
     precomputed_elements: Optional[list[UiElement]] = None,
     precomputed_warnings: Optional[list[dict[str, str]]] = None,
     dump_timeout: Optional[float] = None,
+    fg_app: Optional[str] = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    img, capture_backend = _capture_pil_image(serial, d)
-    orig_w, orig_h = img.size
+    img, capture_backend, stream_screen_size, frame_id, _frame_fg_pkg, frame_obj = capture_fresh_frame(serial, d)
+    orig_w, orig_h = stream_screen_size if stream_screen_size is not None else img.size
 
-    if max_width > 0 and orig_w > max_width:
-        ratio = max_width / float(orig_w)
+    if max_width > 0 and img.width > max_width:
+        ratio = max_width / float(img.width)
         new_w = max_width
-        new_h = max(1, int(round(orig_h * ratio)))
+        new_h = max(1, int(round(img.height * ratio)))
         img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     else:
-        new_w, new_h = orig_w, orig_h
+        new_w, new_h = img.size
 
     scale_x = new_w / float(orig_w)
     scale_y = new_h / float(orig_h)
@@ -229,6 +419,24 @@ def capture_snapshot(
     else:
         img.convert("RGB").save(dest, format="JPEG", quality=quality, optimize=True)
 
+    resolved_fg = _resolve_fresh_fg_app(
+        serial,
+        explicit_fg=fg_app,
+        elements=elements,
+        frame_data=frame_obj,
+    )
+    if frame_obj is not None and resolved_fg:
+        frame_obj.fg_pkg = resolved_fg
+
+    save_ref_meta(
+        str(dest),
+        screen_size=(orig_w, orig_h),
+        output_size=(new_w, new_h),
+        fg_app=resolved_fg,
+        frame_id=frame_id,
+        serial=serial,
+    )
+
     result: dict[str, Any] = {
         "ok": True,
         "path": str(dest),
@@ -243,9 +451,142 @@ def capture_snapshot(
         "degraded": degraded,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if frame_id is not None:
+        result["frame_id"] = frame_id
     if error_code is not None:
         result["error_code"] = error_code
     return result
+
+
+def wait_until_stable(
+    serial: str,
+    d: Any = None,
+    *,
+    roi: Optional[tuple[float, float, float, float]] = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: Optional[str] = None,
+    max_width: int = 540,
+    quality: int = 60,
+    poll_interval_ms: int = 60,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.perf_counter,
+) -> dict[str, Any]:
+    """Wait until consecutive 48x48 grayscale frames converge (`MAD < mad_threshold`).
+
+    Uses `FrameSlot.wait_next()` when a live daemon video stream is active, and falls back
+    cleanly to lightweight ADB screencap polling otherwise. When `out_path` is provided,
+    writes the converged final frame directly without issuing an extra screenshot capture.
+    """
+    t0 = clock_fn()
+    deadline = t0 + max(0.05, float(max_ms) / 1000.0)
+
+    slot = get_stream_manager().get_slot(serial) if serial else None
+    use_stream = slot is not None and slot.get_latest(max_age_ms=1500.0) is not None
+    source = "stream_slot" if use_stream else ("u2" if d is not None else "adb_screencap")
+
+    prev_fp: Optional[bytes] = None
+    last_img: Optional[Image.Image] = None
+    last_screen_size: Optional[tuple[int, int]] = None
+    last_frame_id: Optional[str] = None
+    last_frame_obj: Optional[FrameData] = None
+    last_seq = 0
+    frames_checked = 0
+    last_mad: Optional[float] = None
+    stable = False
+
+    while True:
+        frame_obj: Optional[FrameData] = None
+        if use_stream and slot is not None:
+            if frames_checked == 0:
+                frame_obj = slot.get_latest(max_age_ms=1500.0)
+            else:
+                rem = max(0.01, deadline - clock_fn())
+                frame_obj = slot.wait_next(last_seq, min(rem, 0.35))
+            if frame_obj is None:
+                if clock_fn() >= deadline:
+                    break
+                # Stream temporarily stalled; fall back to screencap polling
+                use_stream = False
+                source = "u2" if d is not None else "adb_screencap"
+                continue
+            last_seq = frame_obj.seq
+            img = frame_obj.to_pil()
+            screen_size = frame_obj.screen_size or get_cached_window_size(serial, d) or img.size
+            frame_id = frame_obj.frame_id
+        else:
+            img, backend = _capture_pil_image(serial, d)
+            source = backend
+            screen_size = img.size
+            frame_id = None
+
+        if roi is not None:
+            fp = frame_fingerprint(crop_roi(img, roi, screen_size=screen_size))
+        elif frame_obj is not None:
+            fp = frame_obj.get_fingerprint()
+        else:
+            fp = frame_fingerprint(img)
+
+        frames_checked += 1
+        last_img = img
+        last_screen_size = screen_size
+        last_frame_id = frame_id
+        last_frame_obj = frame_obj
+
+        if prev_fp is not None:
+            mad = compute_mad(prev_fp, fp)
+            last_mad = mad
+            if mad < mad_threshold:
+                stable = True
+                break
+        prev_fp = fp
+
+        now = clock_fn()
+        if now >= deadline:
+            break
+        if not use_stream and poll_interval_ms > 0:
+            sleep_fn(min(poll_interval_ms / 1000.0, max(0.0, deadline - now)))
+
+    saved_path: Optional[str] = None
+    output_size: Optional[list[int]] = None
+    if out_path and last_img is not None:
+        resolved_fg = _resolve_fresh_fg_app(serial, frame_data=last_frame_obj)
+        if last_frame_obj is not None and resolved_fg:
+            last_frame_obj.fg_pkg = resolved_fg
+        saved_path, out_sz = save_pil_image(
+            last_img,
+            out_path,
+            max_width=max_width,
+            quality=quality,
+            screen_size=last_screen_size,
+            fg_app=resolved_fg,
+            frame_id=last_frame_id,
+            serial=serial,
+        )
+        output_size = [out_sz[0], out_sz[1]]
+    elif last_frame_obj is not None:
+        resolved_fg = _resolve_fresh_fg_app(serial, frame_data=last_frame_obj)
+        if resolved_fg:
+            last_frame_obj.fg_pkg = resolved_fg
+
+    payload: dict[str, Any] = {
+        "ok": stable,
+        "stable": stable,
+        "timed_out": not stable,
+        "source": source,
+        "frames_checked": frames_checked,
+        "final_mad": round(last_mad, 3) if last_mad is not None else None,
+        "mad_threshold": float(mad_threshold),
+        "max_ms": int(max_ms),
+        "roi": list(roi) if roi is not None else None,
+        "elapsed_ms": round((clock_fn() - t0) * 1000, 1),
+    }
+    if last_frame_id is not None:
+        payload["frame_id"] = last_frame_id
+    if saved_path is not None:
+        payload["path"] = saved_path
+        payload["output_size"] = output_size
+    return payload
 
 
 def observe_screen(
@@ -312,6 +653,8 @@ def observe_screen(
             "som": False,
             "capture_backend": snap.get("capture_backend", "adb_screencap"),
         }
+        if snap.get("frame_id"):
+            snap_info["frame_id"] = snap["frame_id"]
         return {
             "ok": True,
             "serial": serial,
@@ -397,6 +740,8 @@ def observe_screen(
             "output_size": snap["output_size"],
             "som": snap["som"],
         }
+        if snap.get("frame_id"):
+            snapshot_info["frame_id"] = snap["frame_id"]
 
     return {
         "ok": True,

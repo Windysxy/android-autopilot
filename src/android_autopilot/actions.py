@@ -12,11 +12,13 @@ if TYPE_CHECKING:
 from .device import (
     get_cached_anim_scale,
     get_cached_window_size,
+    invalidate_fg_app,
     invalidate_u2,
     record_original_ime,
     restore_original_ime,
     run_adb,
 )
+from .device_lock import device_write_lock
 from .diagnostics import (
     detect_inject_events_error,
     detect_non_exported_error,
@@ -640,6 +642,102 @@ def _wait_hierarchy_settled(
     return False, round((clock_fn() - t0) * 1000, 1)
 
 
+def _evaluate_click_guard(
+    serial: str,
+    d: Optional["u2.Device"],
+    cx: int,
+    cy: int,
+    *,
+    ref_info: Optional[dict[str, Any]],
+    expected_pkg: Optional[str],
+    actual_pkg: Optional[str],
+    roi_radius: float,
+    guard_threshold: float,
+    on_change_out: Optional[str],
+    t_guard_start: float,
+    t_action_start: float,
+) -> tuple[bool, dict[str, Any]]:
+    """Evaluate click-centered local ROI MAD guard. Returns `(passed, payload)`."""
+    if ref_info is None:
+        return True, {
+            "passed": True,
+            "expected_app": expected_pkg,
+            "current_app": actual_pkg,
+            "expected_pkg": expected_pkg,
+            "actual_pkg": actual_pkg,
+            "guard_elapsed_ms": round((time.perf_counter() - t_guard_start) * 1000, 1),
+        }
+
+    from .vision import capture_fresh_frame, save_pil_image
+    from .visual_ops import compute_mad, crop_click_roi, frame_fingerprint
+
+    ref_img = ref_info["img"]
+    fresh_img, guard_source, fresh_screen, fresh_frame_id, fresh_fg, _ = capture_fresh_frame(serial, d)
+
+    eff_fresh_screen = fresh_screen or get_cached_window_size(serial, d) or fresh_img.size
+    eff_ref_screen = ref_info.get("screen_size") or eff_fresh_screen
+
+    ref_roi, _ = crop_click_roi(ref_img, cx, cy, eff_ref_screen, roi_radius=roi_radius)
+    fresh_roi, fresh_box = crop_click_roi(fresh_img, cx, cy, eff_fresh_screen, roi_radius=roi_radius)
+
+    roi_mad = compute_mad(frame_fingerprint(ref_roi), frame_fingerprint(fresh_roi))
+    full_mad = compute_mad(frame_fingerprint(ref_img), frame_fingerprint(fresh_img))
+    guard_elapsed_ms = round((time.perf_counter() - t_guard_start) * 1000, 1)
+
+    if roi_mad > guard_threshold:
+        saved_on_change: Optional[str] = None
+        if on_change_out:
+            saved_on_change, _ = save_pil_image(
+                fresh_img,
+                on_change_out,
+                max_width=540,
+                quality=60,
+                screen_size=eff_fresh_screen,
+                fg_app=actual_pkg or fresh_fg,
+                frame_id=fresh_frame_id,
+                serial=serial,
+            )
+        blocked_payload: dict[str, Any] = {
+            "ok": False,
+            "blocked": True,
+            "error_code": "guard_roi_changed",
+            "error": (
+                f"Click target ROI changed before tap (roi_mad={roi_mad:.2f} > threshold={guard_threshold:.2f}); "
+                "click aborted."
+            ),
+            "target": [cx, cy],
+            "roi_mad": round(roi_mad, 3),
+            "full_mad": round(full_mad, 3),
+            "guard_threshold": float(guard_threshold),
+            "roi_radius": float(roi_radius),
+            "roi_box": list(fresh_box),
+            "guard_source": guard_source,
+            "guard_elapsed_ms": guard_elapsed_ms,
+            "on_change_path": saved_on_change,
+            "frame_id": fresh_frame_id,
+            "elapsed_ms": round((time.perf_counter() - t_action_start) * 1000, 1),
+        }
+        return False, blocked_payload
+
+    passed_info: dict[str, Any] = {
+        "passed": True,
+        "roi_mad": round(roi_mad, 3),
+        "full_mad": round(full_mad, 3),
+        "guard_threshold": float(guard_threshold),
+        "roi_radius": float(roi_radius),
+        "roi_box": list(fresh_box),
+        "guard_source": guard_source,
+        "guard_elapsed_ms": guard_elapsed_ms,
+        "frame_id": fresh_frame_id,
+    }
+    if expected_pkg:
+        passed_info["expected_app"] = expected_pkg
+        passed_info["current_app"] = actual_pkg
+        passed_info["expected_pkg"] = expected_pkg
+        passed_info["actual_pkg"] = actual_pkg
+    return True, passed_info
+
+
 def perform_click(
     serial: str,
     d: Optional["u2.Device"],
@@ -655,112 +753,303 @@ def perform_click(
     instance: Optional[int] = None,
     wait_timeout: float = 3.0,
     timeout_scale: float = 1.0,
+    *,
+    guard_ref: Optional[str] = None,
+    roi_radius: float = 0.08,
+    guard_threshold: float = 8.0,
+    on_change_out: Optional[str] = None,
+    guard_pkg: Optional[str] = None,
+    wait_stable: bool = False,
+    roi: Optional[tuple[float, float, float, float]] = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: Optional[str] = None,
+    lock_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     scale = _clamp_scale(timeout_scale)
     effective_wait = wait_timeout * scale
+    guard_enabled = bool(guard_ref or guard_pkg)
 
-    if xy is not None:
-        x, y = xy
-        _adb_tap(serial, x, y, long_press=long_press)
-        return {
-            "ok": True,
-            "method": "xy",
-            "target": [x, y],
-            "long_press": long_press,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-        }
+    with device_write_lock(serial, timeout=lock_timeout):
+        t_guard = time.perf_counter()
+        ref_info: Optional[dict[str, Any]] = None
+        expected_pkg: Optional[str] = guard_pkg
+        actual_pkg: Optional[str] = None
 
-    if index is not None:
-        elem = find_cached_element(serial, index)
-        if elem is None:
-            raise RuntimeError(
-                f"Element index [{index}] not found in cached tree. Run `aap tree` or `aap snap --som` first."
+        if guard_ref:
+            from .vision import load_guard_reference
+
+            ref_info = load_guard_reference(guard_ref)
+            if not expected_pkg and ref_info.get("fg_app"):
+                expected_pkg = str(ref_info["fg_app"])
+
+        # Guard Step 1: check foreground package before tapping
+        if expected_pkg:
+            top = get_top_activity(serial)
+            actual_pkg = (top.get("package") or "").strip()
+            if actual_pkg and actual_pkg != expected_pkg:
+                saved_on_change: Optional[str] = None
+                guard_source: Optional[str] = None
+                fresh_frame_id: Optional[str] = None
+                try:
+                    from .vision import capture_fresh_frame, save_pil_image
+
+                    fresh_img, guard_source, fresh_screen, fresh_frame_id, _, _ = capture_fresh_frame(serial, d)
+                    if on_change_out:
+                        saved_on_change, _ = save_pil_image(
+                            fresh_img,
+                            on_change_out,
+                            max_width=540,
+                            quality=60,
+                            screen_size=fresh_screen or fresh_img.size,
+                            fg_app=actual_pkg,
+                            frame_id=fresh_frame_id,
+                            serial=serial,
+                        )
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "guard_fg_app_changed",
+                    "error": (
+                        f"Foreground app changed from {expected_pkg!r} to {actual_pkg!r}; click aborted."
+                    ),
+                    "expected_app": expected_pkg,
+                    "current_app": actual_pkg,
+                    "expected_pkg": expected_pkg,
+                    "actual_pkg": actual_pkg,
+                    "guard_source": guard_source,
+                    "guard_elapsed_ms": round((time.perf_counter() - t_guard) * 1000, 1),
+                    "on_change_path": saved_on_change,
+                    "frame_id": fresh_frame_id,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+
+        def _finalize_result(res: dict[str, Any], guard_info: Optional[dict[str, Any]]) -> dict[str, Any]:
+            invalidate_fg_app(serial)
+            if guard_info is not None:
+                res["guard"] = guard_info
+            if wait_stable:
+                from .vision import wait_until_stable
+
+                ws = wait_until_stable(
+                    serial,
+                    d,
+                    roi=roi,
+                    max_ms=max_ms,
+                    mad_threshold=mad_threshold,
+                    out_path=out_path,
+                )
+                res["wait_stable"] = ws
+                if ws.get("path"):
+                    res["screenshot"] = ws["path"]
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            return res
+
+        if xy is not None:
+            x, y = xy
+            guard_info: Optional[dict[str, Any]] = None
+            if guard_enabled:
+                passed, g_payload = _evaluate_click_guard(
+                    serial,
+                    d,
+                    x,
+                    y,
+                    ref_info=ref_info,
+                    expected_pkg=expected_pkg,
+                    actual_pkg=actual_pkg,
+                    roi_radius=roi_radius,
+                    guard_threshold=guard_threshold,
+                    on_change_out=on_change_out,
+                    t_guard_start=t_guard,
+                    t_action_start=t0,
+                )
+                if not passed:
+                    return g_payload
+                guard_info = g_payload
+            _adb_tap(serial, x, y, long_press=long_press)
+            return _finalize_result(
+                {
+                    "ok": True,
+                    "method": "xy",
+                    "target": [x, y],
+                    "long_press": long_press,
+                },
+                guard_info,
             )
-        cx, cy = elem.center
-        _adb_tap(serial, cx, cy, long_press=long_press)
-        return {
-            "ok": True,
-            "method": "index",
-            "index": index,
-            "label": elem.display_label(),
-            "target": [cx, cy],
-            "long_press": long_press,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-        }
 
-    if d is None:
-        raise RuntimeError("uiautomator2 connection required for semantic selectors")
+        if index is not None:
+            elem = find_cached_element(serial, index)
+            if elem is None:
+                raise RuntimeError(
+                    f"Element index [{index}] not found in cached tree. Run `aap tree` or `aap snap --som` first."
+                )
+            cx, cy = elem.center
+            guard_info = None
+            if guard_enabled:
+                passed, g_payload = _evaluate_click_guard(
+                    serial,
+                    d,
+                    cx,
+                    cy,
+                    ref_info=ref_info,
+                    expected_pkg=expected_pkg,
+                    actual_pkg=actual_pkg,
+                    roi_radius=roi_radius,
+                    guard_threshold=guard_threshold,
+                    on_change_out=on_change_out,
+                    t_guard_start=t_guard,
+                    t_action_start=t0,
+                )
+                if not passed:
+                    return g_payload
+                guard_info = g_payload
+            _adb_tap(serial, cx, cy, long_press=long_press)
+            return _finalize_result(
+                {
+                    "ok": True,
+                    "method": "index",
+                    "index": index,
+                    "label": elem.display_label(),
+                    "target": [cx, cy],
+                    "long_press": long_press,
+                },
+                guard_info,
+            )
 
-    win_size = get_cached_window_size(serial, d)
-    sel, initial_rect = _resolve_semantic_target(
-        d,
-        text=text,
-        resource_id=resource_id,
-        desc=desc,
-        label=label,
-        contains=contains,
-        prefer_clickable=True,
-        clickable_only=clickable_only,
-        instance=instance,
-        wait_timeout=effective_wait,
-        screen_size=win_size,
-    )
-    if sel is None and initial_rect is None:
-        raise RuntimeError(
-            f"Target element not found within {effective_wait:.1f}s "
-            f"(text={text!r}, desc={desc!r}, label={label!r}, id={resource_id!r}, "
-            f"contains={contains}, clickable={clickable_only}, instance={instance})"
-        )
+        if d is None:
+            raise RuntimeError("uiautomator2 connection required for semantic selectors")
 
-    anim_scale = get_cached_anim_scale(serial)
-
-    if sel is None and initial_rect is not None:
-        # Resolved via clickable ancestor bounds directly from XML
-        cx, cy = _rect_center(initial_rect)
-    elif (
-        anim_scale == 0.0
-        and scale <= 1.0
-        and _rect_is_usable(initial_rect, screen_size=win_size)
-    ):
-        # Fast path when animations are off (0.0x) and initial rect is already on-screen & non-collapsed
-        cx, cy = _rect_center(initial_rect)  # type: ignore[arg-type]
-    else:
-        poll_iv = 0.04 if anim_scale == 0.0 else 0.08
-        cx, cy = _wait_bounds_stable(
-            sel,
-            poll_interval=poll_iv,
-            max_wait=1.5 * scale,
+        win_size = get_cached_window_size(serial, d)
+        sel, initial_rect = _resolve_semantic_target(
+            d,
+            text=text,
+            resource_id=resource_id,
+            desc=desc,
+            label=label,
+            contains=contains,
+            prefer_clickable=True,
+            clickable_only=clickable_only,
+            instance=instance,
+            wait_timeout=effective_wait,
             screen_size=win_size,
-            initial_rect=initial_rect,
         )
+        if sel is None and initial_rect is None:
+            raise RuntimeError(
+                f"Target element not found within {effective_wait:.1f}s "
+                f"(text={text!r}, desc={desc!r}, label={label!r}, id={resource_id!r}, "
+                f"contains={contains}, clickable={clickable_only}, instance={instance})"
+            )
 
-    if cx > 0 or cy > 0:
-        _adb_tap(serial, cx, cy, long_press=long_press)
-    elif sel is not None:
-        if long_press:
-            sel.long_click()
+        anim_scale = get_cached_anim_scale(serial)
+
+        if sel is None and initial_rect is not None:
+            # Resolved via clickable ancestor bounds directly from XML
+            cx, cy = _rect_center(initial_rect)
+        elif (
+            anim_scale == 0.0
+            and scale <= 1.0
+            and _rect_is_usable(initial_rect, screen_size=win_size)
+        ):
+            # Fast path when animations are off (0.0x) and initial rect is already on-screen & non-collapsed
+            cx, cy = _rect_center(initial_rect)  # type: ignore[arg-type]
         else:
-            sel.click()
-    return {
-        "ok": True,
-        "method": "selector" if sel is not None else "clickable_ancestor",
-        "selector": {
-            "text": text,
-            "desc": desc,
-            "label": label,
-            "id": resource_id,
-            "contains": contains,
-            "clickable": clickable_only,
-            "instance": instance,
-        },
-        "target": [cx, cy],
-        "long_press": long_press,
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-    }
+            poll_iv = 0.04 if anim_scale == 0.0 else 0.08
+            cx, cy = _wait_bounds_stable(
+                sel,
+                poll_interval=poll_iv,
+                max_wait=1.5 * scale,
+                screen_size=win_size,
+                initial_rect=initial_rect,
+            )
+
+        guard_info = None
+        if guard_enabled:
+            passed, g_payload = _evaluate_click_guard(
+                serial,
+                d,
+                cx,
+                cy,
+                ref_info=ref_info,
+                expected_pkg=expected_pkg,
+                actual_pkg=actual_pkg,
+                roi_radius=roi_radius,
+                guard_threshold=guard_threshold,
+                on_change_out=on_change_out,
+                t_guard_start=t_guard,
+                t_action_start=t0,
+            )
+            if not passed:
+                return g_payload
+            guard_info = g_payload
+
+        if cx > 0 or cy > 0:
+            _adb_tap(serial, cx, cy, long_press=long_press)
+        elif sel is not None:
+            if long_press:
+                sel.long_click()
+            else:
+                sel.click()
+        return _finalize_result(
+            {
+                "ok": True,
+                "method": "selector" if sel is not None else "clickable_ancestor",
+                "selector": {
+                    "text": text,
+                    "desc": desc,
+                    "label": label,
+                    "id": resource_id,
+                    "contains": contains,
+                    "clickable": clickable_only,
+                    "instance": instance,
+                },
+                "target": [cx, cy],
+                "long_press": long_press,
+            },
+            guard_info,
+        )
 
 
 def perform_type(
+    serial: str,
+    d: Optional["u2.Device"],
+    content: str,
+    index: Optional[int] = None,
+    resource_id: Optional[str] = None,
+    text: Optional[str] = None,
+    label: Optional[str] = None,
+    xy: Optional[tuple[int, int]] = None,
+    clear: bool = False,
+    enter: bool = False,
+    restore_ime: bool = True,
+    use_ime: bool = False,
+    wait_timeout: float = 3.0,
+    timeout_scale: float = 1.0,
+    *,
+    lock_timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    with device_write_lock(serial, timeout=lock_timeout):
+        return _perform_type_locked(
+            serial,
+            d,
+            content=content,
+            index=index,
+            resource_id=resource_id,
+            text=text,
+            label=label,
+            xy=xy,
+            clear=clear,
+            enter=enter,
+            restore_ime=restore_ime,
+            use_ime=use_ime,
+            wait_timeout=wait_timeout,
+            timeout_scale=timeout_scale,
+        )
+
+
+def _perform_type_locked(
     serial: str,
     d: Optional["u2.Device"],
     content: str,
@@ -954,6 +1243,55 @@ def perform_swipe(
     from_xy: Optional[tuple[int, int]] = None,
     to_xy: Optional[tuple[int, int]] = None,
     duration_ms: Optional[int] = None,
+    *,
+    wait_stable: bool = False,
+    roi: Optional[tuple[float, float, float, float]] = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: Optional[str] = None,
+    lock_timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    with device_write_lock(serial, timeout=lock_timeout):
+        return _perform_swipe_locked(
+            d,
+            direction=direction,
+            scale=scale,
+            steps=steps,
+            serial=serial,
+            index=index,
+            resource_id=resource_id,
+            desc=desc,
+            label=label,
+            from_xy=from_xy,
+            to_xy=to_xy,
+            duration_ms=duration_ms,
+            wait_stable=wait_stable,
+            roi=roi,
+            max_ms=max_ms,
+            mad_threshold=mad_threshold,
+            out_path=out_path,
+        )
+
+
+def _perform_swipe_locked(
+    d: Optional["u2.Device"],
+    direction: Optional[str] = None,
+    scale: float = 0.65,
+    steps: int = 12,
+    serial: Optional[str] = None,
+    index: Optional[int] = None,
+    resource_id: Optional[str] = None,
+    desc: Optional[str] = None,
+    label: Optional[str] = None,
+    from_xy: Optional[tuple[int, int]] = None,
+    to_xy: Optional[tuple[int, int]] = None,
+    duration_ms: Optional[int] = None,
+    *,
+    wait_stable: bool = False,
+    roi: Optional[tuple[float, float, float, float]] = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: Optional[str] = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
 
@@ -1014,17 +1352,79 @@ def perform_swipe(
     else:
         raise RuntimeError("Either device serial or uiautomator2 connection is required for swipe")
 
-    return {
+    if serial:
+        invalidate_fg_app(serial)
+
+    payload: dict[str, Any] = {
         "ok": True,
         "direction": dir_label,
         "from": [x1, y1],
         "to": [x2, y2],
         "duration_ms": duration_ms,
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if wait_stable:
+        from .vision import wait_until_stable
+
+        eff_serial = serial or getattr(d, "serial", "") or ""
+        ws = wait_until_stable(
+            eff_serial,
+            d,
+            roi=roi,
+            max_ms=max_ms,
+            mad_threshold=mad_threshold,
+            out_path=out_path,
+        )
+        payload["wait_stable"] = ws
+        if ws.get("path"):
+            payload["screenshot"] = ws["path"]
+    payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return payload
 
 
 def scroll_to_element(
+    d: "u2.Device",
+    text: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    desc: Optional[str] = None,
+    label: Optional[str] = None,
+    contains: bool = True,
+    direction: str = "up",
+    max_swipes: int = 8,
+    click_found: bool = False,
+    clickable_only: bool = False,
+    container_id: Optional[str] = None,
+    container_index: Optional[int] = None,
+    serial: Optional[str] = None,
+    timeout_scale: float = 1.0,
+    scale: float = 0.6,
+    duration_ms: Optional[int] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    lock_timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    with device_write_lock(serial, timeout=lock_timeout):
+        return _scroll_to_element_locked(
+            d,
+            text=text,
+            resource_id=resource_id,
+            desc=desc,
+            label=label,
+            contains=contains,
+            direction=direction,
+            max_swipes=max_swipes,
+            click_found=click_found,
+            clickable_only=clickable_only,
+            container_id=container_id,
+            container_index=container_index,
+            serial=serial,
+            timeout_scale=timeout_scale,
+            scale=scale,
+            duration_ms=duration_ms,
+            sleep_fn=sleep_fn,
+        )
+
+
+def _scroll_to_element_locked(
     d: "u2.Device",
     text: Optional[str] = None,
     resource_id: Optional[str] = None,
@@ -1278,8 +1678,23 @@ def open_target(
     cold: bool = False,
     restart: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    lock_timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    with device_write_lock(serial, timeout=lock_timeout):
+        return _open_target_locked(serial, d, target, cold=cold, restart=restart, sleep_fn=sleep_fn)
+
+
+def _open_target_locked(
+    serial: str,
+    d: Optional["u2.Device"],
+    target: str,
+    cold: bool = False,
+    restart: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    invalidate_fg_app(serial)
     should_stop = bool(cold or restart)
     wait_sec = 0.8 if restart else 0.3
 
@@ -1352,10 +1767,22 @@ def open_target(
     return payload
 
 
-def press_key(serial: str, d: Optional["u2.Device"], key: str) -> dict[str, Any]:
+def press_key(
+    serial: str,
+    d: Optional["u2.Device"],
+    key: str,
+    *,
+    lock_timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    with device_write_lock(serial, timeout=lock_timeout):
+        return _press_key_locked(serial, d, key)
+
+
+def _press_key_locked(serial: str, d: Optional["u2.Device"], key: str) -> dict[str, Any]:
     from .setup_device import dismiss_non_secure_keyguard
 
     t0 = time.perf_counter()
+    invalidate_fg_app(serial)
     normalized = key.lower()
     if normalized == "unlock":
         res = dismiss_non_secure_keyguard(serial)

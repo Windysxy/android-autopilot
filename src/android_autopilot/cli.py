@@ -22,6 +22,7 @@ from .actions import (
     wait_for_condition,
 )
 from .device import connect_u2, list_devices, resolve_serial, run_adb
+from .device_lock import DeviceLockTimeoutError
 from .inspect import (
     format_notifications_text,
     format_state_summary,
@@ -33,27 +34,28 @@ from .inspect import (
 
 SNAP_PRESETS: dict[str, tuple[int, int]] = {
     "fast": (720, 70),
+    "agent": (540, 60),
 }
 
 AGENT_CHEAT_SHEET = """# Android Autopilot (aap) — Compact Agent Cheat Sheet
 Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
   tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
-  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
+  observe [-i|--all-nodes] [--preset agent|fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
   state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
-  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
+  snap [--som] [--preset agent|fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
 Act:
-  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [-c] [--clickable] [--instance I] [--long]
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
   type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--clear] [--enter] [--restore-ime|--keep-ime]
-  swipe (up|down|left|right) [--id ID|--index N] | swipe --from X1,Y1 --to X2,Y2 [--duration-ms MS]
+  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--id ID|--index N] [--wait-stable] [-o PATH]
   scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--scale R] [--duration-ms MS] [--click]
   key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
-Wait & Batch:
-  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG) [--gone] [--settle|--settle-ms MS] [--timeout S]
+Wait, Record & Batch:
+  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG|--wait-stable) [--roi x,y,w,h] [--settle] [-o PATH]
+  record (start [-o MP4] [--max-size 540] [--fps 20]|stop|status|analyze MP4)
   batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
-Setup & Speed:
-  doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start|status [--check]|stop)
-Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70"""
+Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream]|stream|status [--check]|stop)
+Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720"""
 
 
 def _parse_optional_env_int(name: str) -> Optional[int]:
@@ -88,7 +90,7 @@ def _resolve_snap_options(
             eff_w, eff_q = SNAP_PRESETS[env_preset]
         else:
             raise click.BadParameter(
-                f"Environment variable AAP_SNAP_PRESET must be 'standard' or 'fast', got {env_preset!r}"
+                f"Environment variable AAP_SNAP_PRESET must be 'standard', 'fast', or 'agent', got {env_preset!r}"
             )
 
     env_w = _parse_optional_env_int("AAP_SNAP_MAX_WIDTH")
@@ -146,6 +148,17 @@ def _parse_xy(raw: Optional[str], option_name: str = "--xy") -> Optional[tuple[i
         raise click.BadParameter(f"{option_name} expects integer coordinates `x,y`, got {raw!r}") from exc
 
 
+def _parse_roi_opt(raw: Optional[str]) -> Optional[tuple[float, float, float, float]]:
+    if not raw:
+        return None
+    from .visual_ops import parse_roi
+
+    try:
+        return parse_roi(raw)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--roi") from exc
+
+
 class ContextState:
     def __init__(self, serial: Optional[str], as_json: bool, timeout_scale: float = 1.0) -> None:
         self.serial = serial
@@ -153,10 +166,32 @@ class ContextState:
         self.timeout_scale = max(0.5, float(timeout_scale))
 
 
+class _AutopilotGroup(click.Group):
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except DeviceLockTimeoutError as exc:
+            state = ctx.obj if isinstance(ctx.obj, ContextState) else None
+            if state is not None and state.as_json:
+                _emit(
+                    {
+                        "ok": False,
+                        "error_code": exc.error_code,
+                        "error": str(exc),
+                        "serial": exc.serial,
+                        "timeout": exc.timeout,
+                    },
+                    True,
+                )
+            else:
+                click.echo(f"Error [{exc.error_code}]: {exc}", err=True)
+            ctx.exit(1)
+
+
 pass_state = click.make_pass_decorator(ContextState)
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.group(cls=_AutopilotGroup, context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(__version__, "-v", "--version")
 @click.option(
     "--agent-help",
@@ -474,6 +509,17 @@ def tree(
 @click.option("--clickable", "clickable_only", is_flag=True, help="Require a clickable node or clickable ancestor.")
 @click.option("--instance", type=int, default=None, help="0-based instance index to disambiguate duplicate matches.")
 @click.option("--wait", "wait_timeout", type=float, default=3.0, show_default=True, help="Max wait seconds for selector.")
+@click.option("--guard-ref", default=None, help="TOCTOU guard reference (`<frame_id>` or screenshot path).")
+@click.option("--roi-radius", type=float, default=0.08, show_default=True, help="Local click ROI radius (ratio <=1.0 or pixels >1.0).")
+@click.option("--guard-threshold", type=float, default=8.0, show_default=True, help="Max allowed local ROI MAD before aborting click.")
+@click.option("--on-change-out", default=None, help="Save fresh screenshot to PATH when TOCTOU guard blocks the click.")
+@click.option("--guard-pkg", "--guard-app", "guard_pkg", default=None, help="Expected foreground package/app name (aborts with guard_fg_app_changed if different).")
+@click.option("--wait-stable", is_flag=True, help="Wait for visual frame convergence (48x48 MAD) after click lands.")
+@click.option("--roi", default=None, help="Optional ROI (`x,y,w,h` normalized or action-space pixels) for --wait-stable.")
+@click.option("--max-ms", type=int, default=850, show_default=True, help="Max wait budget in ms for --wait-stable.")
+@click.option("--mad-threshold", type=float, default=1.5, show_default=True, help="MAD convergence threshold for --wait-stable.")
+@click.option("--out", "-o", "output_path", default=None, help="Save converged final frame directly when --wait-stable is set.")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex (default: AAP_LOCK_TIMEOUT or 10s).")
 @pass_state
 def click_cmd(
     state: ContextState,
@@ -488,9 +534,21 @@ def click_cmd(
     clickable_only: bool,
     instance: Optional[int],
     wait_timeout: float,
+    guard_ref: Optional[str],
+    roi_radius: float,
+    guard_threshold: float,
+    on_change_out: Optional[str],
+    guard_pkg: Optional[str],
+    wait_stable: bool,
+    roi: Optional[str],
+    max_ms: int,
+    mad_threshold: float,
+    output_path: Optional[str],
+    lock_timeout: Optional[float],
 ) -> None:
     """Click an element by cached index, resource-id, text, content-desc, universal label, or raw x,y."""
     parsed_xy = _parse_xy(xy, "--xy")
+    parsed_roi = _parse_roi_opt(roi)
 
     if parsed_xy is not None or index is not None:
         serial = resolve_serial(state.serial)
@@ -512,8 +570,37 @@ def click_cmd(
         instance=instance,
         wait_timeout=wait_timeout,
         timeout_scale=state.timeout_scale,
+        guard_ref=guard_ref,
+        roi_radius=roi_radius,
+        guard_threshold=guard_threshold,
+        on_change_out=on_change_out,
+        guard_pkg=guard_pkg,
+        wait_stable=wait_stable,
+        roi=parsed_roi,
+        max_ms=max_ms,
+        mad_threshold=mad_threshold,
+        out_path=output_path,
+        lock_timeout=lock_timeout,
     )
-    _emit(res, state.as_json, f"Clicked {res['target']} via {res['method']} ({res['elapsed_ms']} ms)")
+    if res.get("blocked") or not res.get("ok"):
+        code = res.get("error_code", "click_blocked")
+        detail = res.get("error", "Click aborted by guard.")
+        extra = f" (saved: {res['on_change_path']})" if res.get("on_change_path") else ""
+        _emit(res, state.as_json, f"[BLOCKED] {code}: {detail}{extra}")
+        sys.exit(1)
+
+    extra_parts: list[str] = []
+    if res.get("guard"):
+        g = res["guard"]
+        if "roi_mad" in g:
+            extra_parts.append(f"guard=ok(roi_mad={g['roi_mad']})")
+    if res.get("wait_stable"):
+        ws = res["wait_stable"]
+        extra_parts.append(f"stable={ws['stable']}({ws['elapsed_ms']}ms)")
+    if res.get("screenshot"):
+        extra_parts.append(f"saved={res['screenshot']}")
+    suffix = f" [{' '.join(extra_parts)}]" if extra_parts else ""
+    _emit(res, state.as_json, f"Clicked {res['target']} via {res['method']} ({res['elapsed_ms']} ms){suffix}")
 
 
 cli.add_command(click_cmd, name="click")
@@ -535,6 +622,7 @@ cli.add_command(click_cmd, name="click")
     help="Restore original system IME after AdbKeyboard fallback (use --keep-ime for rapid consecutive Unicode typing).",
 )
 @click.option("--use-ime", is_flag=True, help="Force uiautomator2 IME input even for pure ASCII text.")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
 @pass_state
 def type_cmd(
     state: ContextState,
@@ -548,6 +636,7 @@ def type_cmd(
     enter: bool,
     restore_ime: bool,
     use_ime: bool,
+    lock_timeout: Optional[float],
 ) -> None:
     """Type ASCII or Unicode/Chinese text (auto-records original IME; pure ASCII skips IME switching)."""
     parsed_xy = _parse_xy(xy, "--xy")
@@ -566,6 +655,7 @@ def type_cmd(
             d = None
     else:
         serial, d = connect_u2(state.serial)
+    extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
     res = perform_type(
         serial,
         d,
@@ -580,6 +670,7 @@ def type_cmd(
         restore_ime=restore_ime,
         use_ime=use_ime,
         timeout_scale=state.timeout_scale,
+        **extra_kw,
     )
     _emit(res, state.as_json, f"Typed {res['typed_len']} chars ({res['elapsed_ms']} ms)")
 
@@ -594,6 +685,12 @@ def type_cmd(
 @click.option("--from", "from_raw", default=None, help="Custom start coordinates `x1,y1`.")
 @click.option("--to", "to_raw", default=None, help="Custom end coordinates `x2,y2`.")
 @click.option("--duration-ms", type=int, default=None, help="Custom swipe duration in milliseconds.")
+@click.option("--wait-stable", is_flag=True, help="Wait for visual frame convergence (48x48 MAD) after swipe lands.")
+@click.option("--roi", default=None, help="Optional ROI (`x,y,w,h`) for --wait-stable.")
+@click.option("--max-ms", type=int, default=850, show_default=True, help="Max wait budget in ms for --wait-stable.")
+@click.option("--mad-threshold", type=float, default=1.5, show_default=True, help="MAD convergence threshold for --wait-stable.")
+@click.option("--out", "-o", "output_path", default=None, help="Save converged final frame directly when --wait-stable is set.")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
 @pass_state
 def swipe(
     state: ContextState,
@@ -606,10 +703,17 @@ def swipe(
     from_raw: Optional[str],
     to_raw: Optional[str],
     duration_ms: Optional[int],
+    wait_stable: bool,
+    roi: Optional[str],
+    max_ms: int,
+    mad_threshold: float,
+    output_path: Optional[str],
+    lock_timeout: Optional[float],
 ) -> None:
     """Swipe full screen, inside a specific control/wheel (`--id`/`--index`), or between `--from` & `--to`."""
     from_xy = _parse_xy(from_raw, "--from")
     to_xy = _parse_xy(to_raw, "--to")
+    parsed_roi = _parse_roi_opt(roi)
 
     if from_xy is not None and to_xy is not None and duration_ms is not None:
         serial = resolve_serial(state.serial)
@@ -632,8 +736,20 @@ def swipe(
         from_xy=from_xy,
         to_xy=to_xy,
         duration_ms=duration_ms,
+        wait_stable=wait_stable,
+        roi=parsed_roi,
+        max_ms=max_ms,
+        mad_threshold=mad_threshold,
+        out_path=output_path,
+        lock_timeout=lock_timeout,
     )
-    _emit(res, state.as_json, f"Swiped {res['direction']} {res['from']} -> {res['to']} ({res['elapsed_ms']} ms)")
+    extra = ""
+    if res.get("wait_stable"):
+        ws = res["wait_stable"]
+        extra = f" [stable={ws['stable']}({ws['elapsed_ms']}ms)]"
+        if res.get("screenshot"):
+            extra += f" [saved={res['screenshot']}]"
+    _emit(res, state.as_json, f"Swiped {res['direction']} {res['from']} -> {res['to']} ({res['elapsed_ms']} ms){extra}")
 
 
 @cli.command(name="scroll-to")
@@ -650,6 +766,7 @@ def swipe(
 @click.option("--clickable", "clickable_only", is_flag=True, help="Only match clickable elements or clickable ancestors.")
 @click.option("--container-id", default=None, help="Restrict scroll swipes to container matching resource-id.")
 @click.option("--container-index", type=int, default=None, help="Restrict scroll swipes to cached element [N]'s bounds.")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
 @pass_state
 def scroll_to_cmd(
     state: ContextState,
@@ -666,11 +783,13 @@ def scroll_to_cmd(
     clickable_only: bool,
     container_id: Optional[str],
     container_index: Optional[int],
+    lock_timeout: Optional[float],
 ) -> None:
     """Scroll (optionally inside a specific container) until a target element appears."""
     if not (0.1 <= scale <= 0.95):
         raise click.BadParameter(f"--scale must be between 0.1 and 0.95, got {scale}")
     serial, d = connect_u2(state.serial)
+    extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
     res = scroll_to_element(
         d,
         text=text,
@@ -688,6 +807,7 @@ def scroll_to_cmd(
         timeout_scale=state.timeout_scale,
         scale=scale,
         duration_ms=duration_ms,
+        **extra_kw,
     )
     _emit(res, state.as_json, f"Found after {res['swipes']} swipes ({res['elapsed_ms']} ms)")
 
@@ -704,6 +824,11 @@ def scroll_to_cmd(
 @click.option("--settle", is_flag=True, help="After matching, wait for UI hierarchy digest to stabilize (~250ms) so transition animations finish.")
 @click.option("--settle-ms", type=int, default=None, help="Custom post-match hierarchy stabilization window in milliseconds.")
 @click.option("--timeout", type=float, default=10.0, show_default=True, help="Max wait seconds.")
+@click.option("--wait-stable", is_flag=True, help="Wait until visual frames converge (48x48 MAD < threshold).")
+@click.option("--roi", default=None, help="Optional ROI (`x,y,w,h`) for --wait-stable.")
+@click.option("--max-ms", type=int, default=850, show_default=True, help="Max wait budget in ms for --wait-stable.")
+@click.option("--mad-threshold", type=float, default=1.5, show_default=True, help="MAD convergence threshold for --wait-stable.")
+@click.option("--out", "-o", "output_path", default=None, help="Save converged final frame directly when --wait-stable is set.")
 @pass_state
 def wait(
     state: ContextState,
@@ -718,8 +843,41 @@ def wait(
     settle: bool,
     settle_ms: Optional[int],
     timeout: float,
+    wait_stable: bool,
+    roi: Optional[str],
+    max_ms: int,
+    mad_threshold: float,
+    output_path: Optional[str],
 ) -> None:
-    """Poll until a UI element or activity condition is met (replaces blind sleep)."""
+    """Poll until a UI element, activity, or visual stability (`--wait-stable`) condition is met."""
+    parsed_roi = _parse_roi_opt(roi)
+    has_other_cond = any(v is not None for v in (text, resource_id, desc, label, activity, package))
+
+    if wait_stable and not has_other_cond:
+        from .vision import wait_until_stable
+
+        serial = resolve_serial(state.serial)
+        ws = wait_until_stable(
+            serial,
+            None,
+            roi=parsed_roi,
+            max_ms=max_ms,
+            mad_threshold=mad_threshold,
+            out_path=output_path,
+        )
+        if state.as_json:
+            _emit(ws, True)
+        else:
+            status = "Stable" if ws["stable"] else "Timed out"
+            saved_note = f", saved={ws['path']}" if ws.get("path") else ""
+            click.echo(
+                f"{status} after {ws['frames_checked']} frames "
+                f"(final_mad={ws['final_mad']}, source={ws['source']}, {ws['elapsed_ms']} ms{saved_note})"
+            )
+        if not ws["stable"]:
+            sys.exit(1)
+        return
+
     needs_u2 = any(v is not None for v in (text, resource_id, desc, label)) or settle or (settle_ms is not None and settle_ms > 0)
     if needs_u2:
         serial, d = connect_u2(state.serial)
@@ -742,6 +900,27 @@ def wait(
         settle=settle,
         settle_ms=settle_ms,
     )
+    if wait_stable:
+        from .vision import wait_until_stable
+
+        ws = wait_until_stable(
+            serial,
+            d,
+            roi=parsed_roi,
+            max_ms=max_ms,
+            mad_threshold=mad_threshold,
+            out_path=output_path,
+        )
+        res["wait_stable"] = ws
+        if ws.get("path"):
+            res["screenshot"] = ws["path"]
+        if not ws["stable"]:
+            res["ok"] = False
+            res["stable"] = False
+            res["timed_out"] = True
+            _emit(res, state.as_json, f"Condition matched, but visual --wait-stable timed out ({ws['elapsed_ms']} ms)")
+            sys.exit(1)
+
     settle_note = ""
     if "settled" in res:
         settle_note = " (settled)" if res["settled"] else " (settle cap reached)"
@@ -750,11 +929,13 @@ def wait(
 
 @cli.command()
 @click.argument("key_name")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
 @pass_state
-def key(state: ContextState, key_name: str) -> None:
+def key(state: ContextState, key_name: str, lock_timeout: Optional[float]) -> None:
     """Press a system key (back, home, recent, enter, wakeup, unlock, volume_up, power, ...)."""
     serial = resolve_serial(state.serial)
-    res = press_key(serial, None, key_name)
+    extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    res = press_key(serial, None, key_name, **extra_kw)
     if res["key"] == "unlock":
         if res["ok"]:
             detail = "already_unlocked" if res.get("already_unlocked") else f"dismissed via {res.get('method', 'auto')}"
@@ -781,15 +962,17 @@ def key(state: ContextState, key_name: str) -> None:
 @click.argument("target")
 @click.option("--cold", is_flag=True, default=False, help="Force-stop the app before launching for a clean cold start.")
 @click.option("--restart", is_flag=True, default=False, help="Force-stop the app, wait briefly, and relaunch.")
+@click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
 @pass_state
-def open_cmd(state: ContextState, target: str, cold: bool, restart: bool) -> None:
+def open_cmd(state: ContextState, target: str, cold: bool, restart: bool, lock_timeout: Optional[float]) -> None:
     """Open an app package, component (`pkg/.Activity`), or deeplink URL (`scheme://...`)."""
     if "://" in target or "/" in target:
         serial = resolve_serial(state.serial)
         d = None
     else:
         serial, d = connect_u2(state.serial)
-    res = open_target(serial, d, target, cold=cold, restart=restart)
+    extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    res = open_target(serial, d, target, cold=cold, restart=restart, **extra_kw)
     if res.get("restarted"):
         msg = f"Opened {res['target']} [{res['mode']}, restart] ({res['elapsed_ms']} ms)"
     elif res.get("cold_launch"):
@@ -808,9 +991,9 @@ def open_cmd(state: ContextState, target: str, cold: bool, restart: bool) -> Non
 @click.option("--out", "-o", "output_path", default=None, help="Output image file path (defaults to temp JPEG).")
 @click.option(
     "--preset",
-    type=click.Choice(["standard", "fast"], case_sensitive=False),
+    type=click.Choice(["standard", "fast", "agent"], case_sensitive=False),
     default=None,
-    help="Size/quality preset: standard (1080px/q80) or fast (720px/q70). Env: AAP_SNAP_PRESET.",
+    help="Size/quality preset: standard (1080px/q80), fast (720px/q70), or agent (540px/q60). Env: AAP_SNAP_PRESET.",
 )
 @click.option(
     "--max-width",
@@ -891,9 +1074,9 @@ def snap(
 @click.option("--out", "-o", "output_path", default=None, help="Optional output JPEG path when visual fallback triggers.")
 @click.option(
     "--preset",
-    type=click.Choice(["standard", "fast"], case_sensitive=False),
+    type=click.Choice(["standard", "fast", "agent"], case_sensitive=False),
     default=None,
-    help="Fallback screenshot preset: standard (1080px/q75) or fast (720px/q70). Env: AAP_SNAP_PRESET.",
+    help="Fallback screenshot preset: standard (1080px/q75), fast (720px/q70), or agent (540px/q60). Env: AAP_SNAP_PRESET.",
 )
 @click.option(
     "--max-width",
@@ -1158,16 +1341,55 @@ def daemon() -> None:
 @daemon.command(name="start")
 @click.option("--idle-timeout", type=int, default=1800, show_default=True, help="Auto-exit after N idle seconds (0 disables).")
 @click.option("--foreground", is_flag=True, help="Run daemon in foreground instead of detaching.")
+@click.option("--stream", is_flag=True, default=False, help="Also start a low-overhead background video stream into memory FrameSlot.")
+@click.option("--stream-max-size", type=int, default=540, show_default=True, help="Max video dimension in pixels for background stream.")
+@click.option("--stream-fps", type=int, default=15, show_default=True, help="Target FPS for background stream.")
 @pass_state
-def daemon_start(state: ContextState, idle_timeout: int, foreground: bool) -> None:
-    """Start the local background daemon (subsequent `aap` calls auto-route through it)."""
+def daemon_start(
+    state: ContextState,
+    idle_timeout: int,
+    foreground: bool,
+    stream: bool,
+    stream_max_size: int,
+    stream_fps: int,
+) -> None:
+    """Start the local background daemon (optionally with `--stream` for instant FrameSlot snaps & recording)."""
     from .daemon import start_daemon
 
-    res = start_daemon(idle_timeout=idle_timeout, foreground=foreground)
+    stream_serial = state.serial
+    if stream and not stream_serial:
+        try:
+            stream_serial = resolve_serial(None)
+        except Exception:
+            stream_serial = None
+
+    res = start_daemon(
+        idle_timeout=idle_timeout,
+        foreground=foreground,
+        stream=stream,
+        stream_serial=stream_serial,
+        stream_max_size=stream_max_size,
+        stream_fps=stream_fps,
+    )
+    stream_res = res.get("stream")
+    stream_failed = isinstance(stream_res, dict) and not stream_res.get("ok", True)
+    if stream_failed:
+        res["ok"] = False
+        err_detail = stream_res.get("error") or "failed to start stream"
+        msg = (
+            f"Daemon already running (pid={res.get('pid')}, socket={res['socket']}), "
+            f"but stream start failed: {err_detail}"
+            if res.get("already_running")
+            else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}), but stream start failed: {err_detail}"
+        )
+        _emit(res, state.as_json, msg)
+        sys.exit(1)
+
+    stream_note = f", stream=on({stream_max_size}px@{stream_fps}fps)" if stream else ""
     msg = (
-        f"Daemon already running (pid={res.get('pid')}, socket={res['socket']})"
+        f"Daemon already running (pid={res.get('pid')}, socket={res['socket']}{stream_note})"
         if res.get("already_running")
-        else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}, idle_timeout={idle_timeout}s)"
+        else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}, idle_timeout={idle_timeout}s{stream_note})"
     )
     _emit(res, state.as_json, msg)
 
@@ -1195,14 +1417,222 @@ def daemon_status_cmd(state: ContextState, check: bool) -> None:
         _emit(res, True)
     elif res["running"]:
         cached = ", ".join(res.get("cached_devices") or []) or "(none)"
+        streams = res.get("streams") or {}
+        recordings = res.get("recordings") or {}
+        stream_s = ", ".join(f"{k}({v.get('backend', '?')})" for k, v in streams.items()) or "(none)"
+        rec_s = ", ".join(recordings.keys()) or "(none)"
         click.echo(
             f"Daemon RUNNING (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
-            f"requests={res.get('requests_served')}, cached_u2={cached}, socket={res['socket']})"
+            f"requests={res.get('requests_served')}, cached_u2={cached}, "
+            f"streams={stream_s}, recordings={rec_s}, socket={res['socket']})"
         )
     else:
         click.echo(f"Daemon STOPPED (socket={res['socket']})")
     if check and not res.get("running"):
         sys.exit(1)
+
+
+@daemon.group(name="stream")
+def daemon_stream() -> None:
+    """Control per-device background video streams inside the running daemon."""
+
+
+@daemon_stream.command(name="start")
+@click.option("--max-size", type=int, default=540, show_default=True, help="Max video dimension in pixels.")
+@click.option("--fps", type=int, default=15, show_default=True, help="Target stream FPS.")
+@pass_state
+def daemon_stream_start(state: ContextState, max_size: int, fps: int) -> None:
+    """Start a background video stream for the target device inside the running daemon."""
+    from .daemon import is_daemon_running, send_daemon_request
+
+    if not is_daemon_running():
+        payload = {
+            "ok": False,
+            "error_code": "daemon_not_running",
+            "error": "Daemon is not running. Start it first with `aap daemon start --stream`.",
+        }
+        _emit(payload, state.as_json, f"Error: {payload['error']}")
+        sys.exit(1)
+    serial = state.serial or resolve_serial(None)
+    res = send_daemon_request({"action": "stream_start", "serial": serial, "max_size": max_size, "fps": fps}, timeout=15.0)
+    if not res.get("ok"):
+        _emit(res, state.as_json, f"Error: {res.get('error', 'Failed to start stream')}")
+        sys.exit(1)
+    _emit(res, state.as_json, f"Stream started for {serial} ({max_size}px @ {fps}fps)")
+
+
+@daemon_stream.command(name="stop")
+@click.option("--all", "stop_all_flag", is_flag=True, help="Stop all active streams.")
+@pass_state
+def daemon_stream_stop(state: ContextState, stop_all_flag: bool) -> None:
+    """Stop the background video stream for the target device (or `--all`)."""
+    from .daemon import is_daemon_running, send_daemon_request
+
+    if not is_daemon_running():
+        payload = {"ok": True, "stopped": False, "running": False}
+        _emit(payload, state.as_json, "Daemon is not running.")
+        return
+    serial = None if stop_all_flag else (state.serial or None)
+    if serial is None and not stop_all_flag:
+        try:
+            serial = resolve_serial(None)
+        except Exception:
+            stop_all_flag = True
+    res = send_daemon_request({"action": "stream_stop", "serial": serial, "all": stop_all_flag}, timeout=10.0)
+    msg = "Stopped all streams" if res.get("stopped_all") else f"Stream stop ({serial}): stopped={res.get('stopped')}"
+    _emit(res, state.as_json, msg)
+
+
+@daemon_stream.command(name="status")
+@pass_state
+def daemon_stream_status(state: ContextState) -> None:
+    """Show active background video streams inside the running daemon."""
+    from .daemon import is_daemon_running, send_daemon_request
+
+    if not is_daemon_running():
+        payload = {"ok": True, "running": False, "count": 0, "streams": {}}
+        _emit(payload, state.as_json, "Daemon is not running (no active streams).")
+        return
+    res = send_daemon_request({"action": "stream_status", "serial": state.serial}, timeout=5.0)
+    if state.as_json:
+        _emit(res, True)
+        return
+    if state.serial:
+        st = res.get("stream")
+        if st:
+            click.echo(
+                f"Stream {st['serial']}: running={st['running']} backend={st['backend']} "
+                f"degraded={st['degraded']} frames={st['frames_received']} {st['max_size']}px@{st['fps']}fps"
+            )
+        else:
+            click.echo(f"No stream active for {state.serial}")
+    else:
+        streams = res.get("streams") or {}
+        if not streams:
+            click.echo("No active streams.")
+        else:
+            for s, st in streams.items():
+                click.echo(
+                    f"Stream {s}: running={st['running']} backend={st['backend']} "
+                    f"degraded={st['degraded']} frames={st['frames_received']} {st['max_size']}px@{st['fps']}fps"
+                )
+
+
+@cli.group()
+def record() -> None:
+    """Record MP4 screen video (zero-extra-load stream tee or scrcpy fallback) and run 0-Token temporal anomaly analysis."""
+
+
+@record.command(name="start")
+@click.option("--out", "-o", "output_path", default=None, help="Output MP4 file path (defaults to temp MP4).")
+@click.option("--max-size", type=int, default=540, show_default=True, help="Max video width/dimension in pixels.")
+@click.option("--fps", type=int, default=20, show_default=True, help="Recording target FPS.")
+@click.option("--analyze/--no-analyze", default=True, show_default=True, help="Run 48x48 temporal anomaly analysis (flash/black/white/transitions).")
+@pass_state
+def record_start(
+    state: ContextState,
+    output_path: Optional[str],
+    max_size: int,
+    fps: int,
+    analyze: bool,
+) -> None:
+    """Start recording the device screen to MP4."""
+    from .stream import get_record_manager
+
+    serial = resolve_serial(state.serial)
+    res = get_record_manager().start_recording(
+        serial,
+        output_path=output_path,
+        max_size=max_size,
+        fps=fps,
+        analyze=analyze,
+    )
+    _emit(res, state.as_json, f"Recording started [{res['mode']}] -> {res['path']}")
+
+
+@record.command(name="stop")
+@click.option("--analyze/--no-analyze", default=None, help="Override whether to run temporal anomaly analysis on stop.")
+@pass_state
+def record_stop(state: ContextState, analyze: Optional[bool]) -> None:
+    """Stop active recording, finalize MP4, and optionally return 0-Token temporal anomaly analysis."""
+    from .stream import get_record_manager
+
+    serial = resolve_serial(state.serial)
+    res = get_record_manager().stop_recording(serial, analyze=analyze)
+    if state.as_json:
+        _emit(res, True)
+    elif not res.get("ok"):
+        click.echo(f"Error: {res.get('error', 'No active recording')}", err=True)
+    else:
+        summary_note = ""
+        if res.get("analysis"):
+            a = res["analysis"]
+            summary_note = (
+                f" | frames={a['frames_analyzed']} transitions={a['transitions_count']} "
+                f"flash={a['flash_count']} black={a['black_frame_count']} white={a['white_frame_count']}"
+            )
+        click.echo(
+            f"Recording stopped [{res['mode']}]: {res['path']} "
+            f"({res['bytes']} bytes, {res['duration_ms']} ms{summary_note})"
+        )
+    if not res.get("ok"):
+        sys.exit(1)
+
+
+@record.command(name="status")
+@pass_state
+def record_status(state: ContextState) -> None:
+    """Inspect active screen recordings."""
+    from .stream import get_record_manager
+
+    res = get_record_manager().status(state.serial)
+    if state.as_json:
+        _emit(res, True)
+        return
+    if state.serial:
+        sess = res.get("session")
+        if sess:
+            click.echo(f"Recording ACTIVE [{sess['mode']}] {sess['serial']} -> {sess['path']} ({sess['elapsed_ms']} ms)")
+        else:
+            click.echo(f"No active recording for {state.serial}")
+    else:
+        recs = res.get("recordings") or {}
+        if not recs:
+            click.echo("No active recordings.")
+        else:
+            for s, sess in recs.items():
+                click.echo(f"Recording ACTIVE [{sess['mode']}] {s} -> {sess['path']} ({sess['elapsed_ms']} ms)")
+
+
+@record.command(name="analyze")
+@click.argument("mp4_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--transition-threshold", type=float, default=8.0, show_default=True, help="Adjacent-frame MAD rising-edge threshold.")
+@click.option("--flash-return-threshold", type=float, default=2.0, show_default=True, help="Max MAD(i-2, i) to confirm single-frame flash return.")
+@click.option("--flash-jump-threshold", type=float, default=12.0, show_default=True, help="Min MAD(i-1, i) to flag single-frame flash jump.")
+@pass_state
+def record_analyze(
+    state: ContextState,
+    mp4_path: str,
+    transition_threshold: float,
+    flash_return_threshold: float,
+    flash_jump_threshold: float,
+) -> None:
+    """Analyze an existing MP4 video offline for transitions, single-frame flashes, black/white frames."""
+    from .visual_ops import analyze_video_file
+
+    res = analyze_video_file(
+        mp4_path,
+        transition_threshold=transition_threshold,
+        flash_return_threshold=flash_return_threshold,
+        flash_jump_threshold=flash_jump_threshold,
+    )
+    msg = (
+        f"Analyzed {res['frames_analyzed']} frames ({res['duration_ms']} ms, {res['effective_fps']} fps) "
+        f"in {res['analyze_elapsed_ms']} ms | transitions={res['transitions_count']} "
+        f"flash={res['flash_count']} black={res['black_frame_count']} white={res['white_frame_count']} "
+        f"anomalies={res['anomalies_detected']}"
+    )
+    _emit(res, state.as_json, msg)
 
 
 def main() -> None:

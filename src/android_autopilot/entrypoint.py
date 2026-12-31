@@ -60,20 +60,25 @@ def _should_use_daemon(argv: list[str]) -> bool:
     return os.path.exists(_socket_path())
 
 
+_EXCLUDED_DAEMON_ENV = frozenset({"AAP_DAEMON_SOCKET", "AAP_NO_DAEMON"})
+
+
+def _collect_forwarded_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    if "ANDROID_SERIAL" in os.environ:
+        env["ANDROID_SERIAL"] = os.environ["ANDROID_SERIAL"]
+    for k, v in os.environ.items():
+        if k.startswith("AAP_") and k not in _EXCLUDED_DAEMON_ENV:
+            env[k] = v
+    return env
+
+
 def _try_daemon_exec(argv: list[str]) -> int | None:
     path = _socket_path()
     payload = {
         "action": "exec",
         "argv": argv,
-        "env": {
-            "ANDROID_SERIAL": os.environ.get("ANDROID_SERIAL"),
-            "AAP_SERIAL": os.environ.get("AAP_SERIAL"),
-            "AAP_TIMEOUT_SCALE": os.environ.get("AAP_TIMEOUT_SCALE"),
-            "AAP_DUMP_TIMEOUT": os.environ.get("AAP_DUMP_TIMEOUT"),
-            "AAP_SNAP_PRESET": os.environ.get("AAP_SNAP_PRESET"),
-            "AAP_SNAP_MAX_WIDTH": os.environ.get("AAP_SNAP_MAX_WIDTH"),
-            "AAP_SNAP_QUALITY": os.environ.get("AAP_SNAP_QUALITY"),
-        },
+        "env": _collect_forwarded_env(),
         "cwd": os.getcwd(),
     }
     try:

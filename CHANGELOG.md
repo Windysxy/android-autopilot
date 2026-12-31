@@ -2,6 +2,18 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **后台视频流与内存最新帧槽（`aap daemon start --stream` / `aap daemon stream`）**：新增 `stream.py`，在常驻守护进程里为每台设备开一条低开销的后台视频流（优先使用 `scrcpy-server` 原始 H.264 视频流，不可用时自动退回 `adb exec-out screenrecord`，再由 `ffmpeg` 解成 JPEG 写入只保留最新帧的内存槽 `FrameSlot` 和最近 16 帧的 `frame_id` 索引）。开启后，`aap snap`、画面静止等待和点击前校验都会直接读内存里的最新一帧（`capture_backend="stream_slot"`），不用每次重复调 `adb screencap`；如果本机没装 `ffmpeg` 或视频流断开，会自动退回原有截屏方式并在后台按退避间隔重连。
+- **按画面变化判断静止（`--wait-stable`）与更轻量的 `agent` 预设**：
+  - `aap snap` 和 `aap observe` 新增 `--preset agent`（`540px / quality=60`），适合大模型快速看图。
+  - `click`、`swipe` 和 `wait` 新增 `--wait-stable`、`--roi x,y,w,h`（支持 `0..1` 比例坐标或屏幕像素坐标）、`--max-ms`（默认 `850`）、`--mad-threshold`（默认 `1.5`）和 `--out/-o`。它会把连续帧缩成 `48×48` 灰度图计算像素平均绝对差（MAD），一旦两帧差异小于阈值就立刻返回；传入 `-o` 时直接保存停稳后的最后一帧，不再额外截一次屏。
+- **防误点校验（`click --guard-ref` / `--guard-pkg` / `--guard-app`）**：针对“看图决定点击位置”到“真正点下去”之间屏幕突然弹出广告、弹窗或切走页面（即 TOCTOU 竞态）的问题，`aap click` 新增 `--guard-ref <frame_id|图片路径>`、`--roi-radius`（默认 `0.08`）、`--guard-threshold`（默认 `8.0`）、`--on-change-out <路径>` 和 `--guard-pkg/--guard-app <包名>`。点击前会先核对前台应用包名（变化时返回 `guard_fg_app_changed`，包含 `expected_app`/`current_app`），再只比对点击坐标周围小区域（ROI）的画面变化（背景视频播放不影响静态按钮），局部差异超限时中止点击、按需保存最新画面并返回 `guard_roi_changed`（退出码 `1`）。
+- **单设备跨进程写操作互斥锁（`device_lock.py`）**：使用 `fcntl.flock`（非 POSIX 环境退回线程锁）为 `click`、`swipe`、`type`、`key`、`open`、`scroll-to` 提供同设备跨进程写互斥，同时支持同线程可重入（例如 `type` 内部调用 `click` 或 `batch` 连续步骤不会死锁）。超时时间默认 `10s`（可通过 `AAP_LOCK_TIMEOUT` 或 `--lock-timeout` 调整），超时返回结构化 `device_busy` 错误与退出码 `1`。
+- **分流录屏与零大模型开销的画面异常分析（`aap record` + `visual_ops.py`）**：新增 `aap record start|stop|status|analyze`（默认 `--max-size 540 --fps 20`）。当后台视频流开启时，`record start` 直接从内存帧槽分流一份给 `ffmpeg` 编码为 MP4（不给手机增加第二路编码负担），并同步做 `48×48` 灰度时序分析；未开视频流时自动退回 `scrcpy --record`（或 `adb shell screenrecord`）并将状态写入临时文件以便 `--no-daemon` 下也能正常 `record stop`。`TemporalAnalyzer` 与离线命令 `aap record analyze <mp4>` 可检测页面切换次数（相邻帧 MAD 上升沿）、单帧闪烁（`MAD(i-2, i) < 2.0` 且 `MAD(i-1, i) > 12.0`）、纯黑帧（均值 `< 12` 且标准差 `< 4`）和纯白帧（均值 `> 248` 且标准差 `< 4`，避免把正常亮白界面误报成白屏）。
+- **守护进程环境变量透传与 `batch` 参数别名补全**：`entrypoint.py` 和 `daemon.py` 现透传所有 `AAP_*` 环境变量（`AAP_DAEMON_SOCKET` 和 `AAP_NO_DAEMON` 除外）及 `ANDROID_SERIAL`；`daemon status` 同步展示当前活跃的视频流和录屏会话；`batch.py` 补齐所有 v0.4.0 参数的 snake_case 别名。
+
 ## [0.3.4] - 2026-12-31
 
 ### Added & Improved (P0–P2 Stability, Timeout Protection & Safe Unlock)

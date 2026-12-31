@@ -18,11 +18,13 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
 2. **Inspect structured state before guessing why something failed.**
    - Run `aap state --pkg <package>` for a compact 3-line summary (top Activity, pixel screen size/orientation, wake state, notification/error counts; pass `--log-lines N` to include error logcat lines, or `--json` for full JSON).
    - Run `aap notifs --pkg <package>` for compact one-line-per-notification output (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`).
-3. **Replace blind `sleep` with conditional waits.**
+3. **Replace blind `sleep` with conditional or visual-convergence waits.**
    - Use `aap wait --text "..."` or `aap wait --activity MainActivity --settle` instead of `sleep 3` (`--settle` / `--settle-ms` waits for hierarchy digest stability so animations finish before the next `tree`).
+   - On opaque/animated/video surfaces where hierarchy dumps are slow or absent, use `--wait-stable` (on `click`, `swipe`, or `wait`) with optional `--roi x,y,w,h`, `--max-ms 850`, `--mad-threshold 1.5`, and `-o <path>` (saves the converged final frame directly with 0 extra capture!).
    - Need a clean cold start before waiting? Use `aap open <pkg|pkg/.Act> --cold` or `--restart` (runs `am force-stop` first, aligned with `iap open`).
-4. **Use `aap snap` ONLY for visual verification or non-tree surfaces, and handle `hierarchy_timeout` cleanly.**
-   - Plain visual checks (layout truncation, colors, Super Island capsule, home widgets): `aap snap --preset fast` (720px/q70, or set `AAP_SNAP_PRESET=fast` / `AAP_SNAP_MAX_WIDTH` / `AAP_SNAP_QUALITY`). Without `--som`, `aap snap` **skips `uiautomator2` hierarchy & RPC completely** and captures directly via lightweight `adb exec-out screencap -p`.
+4. **Use `aap snap` ONLY for visual verification or non-tree surfaces, protect coordinate taps with `--guard-ref`, and handle `hierarchy_timeout` cleanly.**
+   - Plain visual checks (layout truncation, colors, Super Island capsule, home widgets): `aap snap --preset agent` (`540px/q60`, lowest VLM token cost) or `--preset fast` (`720px/q70`), or set `AAP_SNAP_PRESET=agent`. Without `--som`, `aap snap` **skips `uiautomator2` hierarchy & RPC completely**: when `aap daemon start --stream` is active it reads directly from memory (`capture_backend="stream_slot"` + `frame_id`), otherwise it uses lightweight `adb exec-out screencap -p`.
+   - **Prevent TOCTOU mis-clicks**: pass `--guard-ref <frame_id|snap_path>` (and optional `--guard-pkg/--guard-app <pkg>`, `--roi-radius 0.08`, `--guard-threshold 8.0`, `--on-change-out <path>`) to `aap click`. It verifies foreground package (`guard_fg_app_changed`, reporting `expected_app`/`current_app`) and local click-centered ROI MAD (`guard_roi_changed`) under a per-device cross-process write mutex (`device_busy` on contention) — ignoring unrelated background video motion outside the clicked button!
    - Hard-to-locate custom views / launcher widgets: `aap snap --som` overlays `#N` Set-of-Mark boxes directly onto the downscaled screenshot and caches those exact indices — then call `aap click --index N` with zero pixel math.
    - `aap tree`, `aap observe`, and `aap snap --som` support `--dump-timeout <sec>` (default `6s`, or env `AAP_DUMP_TIMEOUT`). On live video / high-FPS / continuously animated screens where hierarchy dumping times out, they return `hierarchy_timeout`, auto-attach a lightweight fallback screenshot, and prompt switching to `aap click --xy X,Y` or `aap type "..." --xy X,Y`.
 5. **Run `aap doctor` first on a new device (and `aap unlock` / `aap prep` when needed).**
@@ -79,18 +81,24 @@ aap state --pkg com.example.app --log-lines 10
 aap notifs --pkg com.example.app
 aap logcat --pkg com.example.app -n 50 -l E
 
-# 5. Visual verification & Set-of-Mark fallback
-aap snap --preset fast               # No --som: skips u2 RPC completely, direct lightweight `adb exec-out screencap -p`
-aap snap --som --dump-timeout 6      # Screenshot + #N bounding boxes + element legend (degrades cleanly on timeout)
+# 5. Visual verification, TOCTOU guard, visual settling & Set-of-Mark fallback
+aap snap --preset agent -o /tmp/before.jpg        # 540px/q60; uses daemon stream FrameSlot if active, else adb screencap
+aap snap --som --dump-timeout 6                   # Screenshot + #N bounding boxes + element legend (degrades cleanly on timeout)
+aap click --xy 540,1800 --guard-ref /tmp/before.jpg --on-change-out /tmp/changed.jpg --wait-stable -o /tmp/after.jpg
+aap wait --wait-stable --roi 0.0,0.1,1.0,0.8 --max-ms 850 --mad-threshold 1.5 -o /tmp/settled.jpg
 
 # 6. Install APK
 aap install path/to/app-debug.apk --launch com.example.app
 
-# 7. Eliminate per-command startup latency (batch with built-in `sleep` & local Unix-socket daemon)
-aap daemon start             # Start persistent local daemon; all `aap` calls auto-route through it
-aap daemon status            # Inspect daemon PID, uptime, cached u2 devices
+# 7. Eliminate per-command latency, stream FrameSlot & zero-token video anomaly recording
+aap daemon start --stream --stream-max-size 540 --stream-fps 15  # Persistent daemon + background scrcpy-server/ffmpeg FrameSlot
+aap daemon stream status     # Inspect active background video streams (`daemon stream start|stop|status`)
+aap daemon status            # Inspect daemon PID, uptime, cached u2 devices, active streams & recordings
 aap daemon status --check    # Exit 0 if running, exit 1 if stopped (works in text & `--json` modes)
-aap daemon stop              # Stop daemon (also auto-exits after 30 min idle & restores recorded IME)
+aap daemon stop              # Stop daemon (also stops streams/recordings, restores recorded IME)
+aap record start -o /tmp/run.mp4 --max-size 540 --fps 20         # Tee from live FrameSlot or scrcpy/screenrecord fallback
+aap record stop              # Finalize MP4 + return 48x48 temporal analysis (transitions, single-frame flash, black/white frames)
+aap record analyze /tmp/run.mp4                                  # Offline 0-token temporal anomaly scan on any MP4
 aap batch -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
 aap batch --stop-on-opaque -c 'open com.game.app; observe; click --label "Play"' # Aborts on opaque_ui_surface + attaches screenshot; batch summarizes all `snapshots` & total elapsed_ms
 aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin (failed steps report top_app)
@@ -109,7 +117,7 @@ EOF
 - On multi-step debugging sessions, run `aap daemon start` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**. Use `aap daemon status --check` in scripts to test readiness cleanly by exit code.
 - On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.
 - Pass `--json` before the subcommand (`aap --json tree`, `aap --json state`, `aap --json notifs`) for structured machine parsing.
-- Configure global fast screenshot and hierarchy timeout defaults for multi-agent setups via `AAP_DUMP_TIMEOUT` (default `6` seconds), `AAP_SNAP_PRESET=fast`, `AAP_SNAP_MAX_WIDTH=720`, and `AAP_SNAP_QUALITY=70` (all forwarded transparently through `aap daemon`).
+- Configure global defaults for multi-agent setups via `AAP_DUMP_TIMEOUT` (default `6` seconds), `AAP_LOCK_TIMEOUT` (default `10` seconds for per-device write mutex), `AAP_SNAP_PRESET=agent`, `AAP_SNAP_MAX_WIDTH=540`, and `AAP_SNAP_QUALITY=60` (all `AAP_*` env vars except `AAP_DAEMON_SOCKET`/`AAP_NO_DAEMON` plus `ANDROID_SERIAL` are forwarded transparently through `aap daemon`).
 
 ## Troubleshooting
 

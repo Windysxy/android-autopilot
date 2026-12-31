@@ -17,10 +17,12 @@ _ADB_PATH_CACHE: Optional[str] = None
 _U2_CACHE: dict[str, Any] = {}
 _WINDOW_SIZE_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
 _ANIM_SCALE_CACHE: dict[str, tuple[Optional[float], float]] = {}
+_FG_APP_CACHE: dict[str, tuple[str, float]] = {}
 _ORIGINAL_IME_MEM: dict[str, str] = {}
 
 _WINDOW_SIZE_TTL_SEC = 10.0
 _ANIM_SCALE_TTL_SEC = 15.0
+_FG_APP_TTL_SEC = 3.0
 _ADB_IME_MARKERS = ("adbkeyboard", "fastinputime", "com.github.uiautomator")
 
 
@@ -178,10 +180,12 @@ def invalidate_u2(serial: Optional[str] = None) -> None:
         _U2_CACHE.clear()
         _WINDOW_SIZE_CACHE.clear()
         _ANIM_SCALE_CACHE.clear()
+        _FG_APP_CACHE.clear()
     else:
         _U2_CACHE.pop(serial, None)
         _WINDOW_SIZE_CACHE.pop(serial, None)
         _ANIM_SCALE_CACHE.pop(serial, None)
+        _FG_APP_CACHE.pop(serial, None)
 
 
 def cached_u2_serials() -> list[str]:
@@ -245,6 +249,29 @@ def invalidate_anim_scale(serial: Optional[str] = None) -> None:
         _ANIM_SCALE_CACHE.clear()
     else:
         _ANIM_SCALE_CACHE.pop(serial, None)
+
+
+def get_cached_fg_app(serial: str) -> Optional[str]:
+    entry = _FG_APP_CACHE.get(serial)
+    if entry is None:
+        return None
+    pkg, ts = entry
+    if (time.monotonic() - ts) < _FG_APP_TTL_SEC:
+        return pkg
+    return None
+
+
+def set_cached_fg_app(serial: str, pkg: Optional[str]) -> None:
+    cleaned = (pkg or "").strip()
+    if serial and cleaned:
+        _FG_APP_CACHE[serial] = (cleaned, time.monotonic())
+
+
+def invalidate_fg_app(serial: Optional[str] = None) -> None:
+    if serial is None:
+        _FG_APP_CACHE.clear()
+    else:
+        _FG_APP_CACHE.pop(serial, None)
 
 
 def _ime_state_file(serial: str) -> Path:

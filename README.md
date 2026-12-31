@@ -23,7 +23,9 @@
 | **`uiautomator2`** | Android 上常用的开源界面自动化服务，装在手机后台后，电脑可以直接查询屏幕上的按钮文字、位置并模拟操作。 |
 | **语义 UI 树** | 手机屏幕上所有按钮、文字、输入框在系统内部组成的层级结构（类似网页的 DOM 树）。裁剪后发给 AI，比发截图快得多、也更准。 |
 | **SoM（Set-of-Mark）编号截图** | 遇到没有文字标签的图标或自绘页面时，自动截一张小图并在每个可点击区域画上 `#1`、`#2` 编号框，AI 直接报编号点击，不用自己算像素坐标。 |
-| **`daemon` 常驻进程** | 在电脑后台保持一条与手机的持久连接。开启后，每次执行普通 `aap` 命令都不用重新初始化连接，单步耗时能大幅缩短。 |
+| **`daemon` 常驻进程** | 在电脑后台保持一条与手机的持久连接。开启后，每次执行普通 `aap` 命令都不用重新初始化连接，还可以附带开启一条低开销的后台视频流（`--stream`），把最新画面缓存在内存里供截屏、静帧等待和录屏直接复用。 |
+| **MAD（平均绝对差）与 ROI（关注区域）** | 把两张图缩成 `48×48` 灰度图后逐像素算平均差值叫 MAD，用来快速判断画面停稳了没有或有没有闪烁；ROI 指只截取屏幕里的一块区域（例如点击点附近的小方框）来比对，避免被页面别处的动画或视频干扰。 |
+| **TOCTOU 防误点校验** | Time-Of-Check to Time-Of-Use，指“刚看完图决定点这里”到“命令真正发到手机上”的几百毫秒里，屏幕突然弹出广告或切走了页面。给 `click` 传 `--guard-ref` 后，点之前会复查目标小区域和前台应用，有变化就立刻取消点击。 |
 | **Agent Skills（`SKILL.md`）** | 写给 Claude Code、Cursor、Gemini CLI 等 AI 助手看的操作说明书，装上后 AI 就知道什么时候该调用哪些 `aap` 命令。 |
 
 ---
@@ -105,10 +107,16 @@ ln -s /path/to/android-autopilot/skills/android-ai-friendly ~/.gemini/config/ski
   - `aap scroll-to` 新增 `--scale`（滑动幅度 `0.1–0.95`，Compose 懒加载长列表建议 `0.75`）和 `--duration-ms`（滑动时长），必须连续两次滑动后屏幕可见节点集合都没有变化才判定滑到底，防止长列表还没加载出来就被误判到底；如果命中了不可点击的子节点文字，会自动回退去点它最近的可点击父节点。滑动也支持限定在指定滚轮或列表容器里操作。
 - **冷启应用与按条件等待（`aap open` / `aap wait`）**：`aap open <目标>` 新增 `--cold` 和 `--restart` 参数，拉起前先用 `am force-stop` 停止旧进程，确保每次调试都从干净的冷启动状态开始（与配套 iOS 调试工具 `iap open` 用法一致）。`aap wait` 可以一直轮询等到某个页面（Activity）打开，或者某个文字出现/消失再继续下一步；加上 `--settle` 或 `--settle-ms 300` 后，会在条件满足后继续确认界面结构已静止再返回，防止紧接着抓树时页面还在动画半程。
 - **卡顿手机和慢动画自适应（`--slow` / `--timeout-scale` / `AAP_TIMEOUT_SCALE`）**：点击之前会短暂确认按钮位置已经停稳（防止页面刚弹出来还在缩放或滑动时点偏）；输入前会确认输入框拿到焦点；流畅设备几乎不增加耗时，遇到老机器或慢速模拟器加上 `--slow` 会自动放宽等待窗口。
-- **后台常驻与批量执行（`aap daemon` + `aap batch`）**：
-  - `aap daemon start` 会在后台起一个常驻服务，开启后平时敲的任何单条 `aap` 命令都会自动复用这条热连接，5 步操作的耗时从 4.92 秒压到 **1.56 秒**。新增 `aap daemon status --check`，运行中返回退出码 `0`，已停止返回 `1`（文本模式和 `--json` 模式都生效），方便脚本直接判断后台服务是否存活。
+- **后台常驻、视频流内存帧槽与批量执行（`aap daemon` + `aap batch`）**：
+  - `aap daemon start` 会在后台起一个常驻服务，开启后平时敲的任何单条 `aap` 命令都会自动复用这条热连接，5 步操作的耗时从 4.92 秒压到 **1.56 秒**。加上 `--stream`（或用 `aap daemon stream start|stop|status` 单独管理）后，后台还会用 `scrcpy-server`（无可用时自动退回 `adb screenrecord`）加 `ffmpeg` 维持一条低码率视频流，把最新一帧和最近 16 帧的 `frame_id` 存在内存里；没装 `ffmpeg` 时自动退回原有截屏流程。`aap daemon status --check` 运行中返回退出码 `0`，已停止返回 `1`（文本模式和 `--json` 模式都生效）。
   - `aap batch` 可以把多条指令打包在一次进程里连续跑完（内置轻量 `sleep <秒数>` 步骤，某步失败中断时顺带回传当前前台页面，省去回查），结束时自动汇总本批产生的所有截图路径（`snapshots`）和总耗时。新增 `--stop-on-opaque`，一旦遇到读不到内部控件的自绘界面（`opaque_ui_surface`，例如游戏或全屏画布），会立刻中止后续步骤并自动附上一张截图返回。
-- **轻量截图与编号点击（`aap snap` / `aap snap --som`）**：真的需要看视觉样式或操作非标准控件时，自动把超高分辨率截图压成几十 KB 的 JPEG；**未传 `--som` 时会彻底跳过 `uiautomator2` 节点树查询和远程调用（RPC），直接走轻量的 `adb exec-out screencap -p` 截屏**。加上 `--som` 会在可点击元素上画好 `#1`、`#2` 编号框，AI 直接说点几号就行。支持 `--preset fast`（`720px / quality=70`）及环境变量 `AAP_SNAP_PRESET` / `AAP_SNAP_MAX_WIDTH` / `AAP_SNAP_QUALITY`，方便多模态子 Agent 进一步节省读图开销。
+- **画面停稳等待、防误点校验与写互斥锁（`--wait-stable` / `--guard-ref` / `device_busy`）**：
+  - `click`、`swipe` 和 `wait` 新增 `--wait-stable`（配合 `--roi x,y,w,h`、`--max-ms 850`、`--mad-threshold 1.5` 和 `-o <路径>`），通过比对相邻帧的 `48×48` 灰度 MAD 判断转场动画有没有播完，停稳后立刻返回并可直接保存停稳那一帧，不再多截一次图。
+  - `aap click` 新增 `--guard-ref <frame_id|图片路径>`、`--roi-radius`（默认 `0.08`）、`--guard-threshold`（默认 `8.0`）、`--on-change-out <路径>` 和 `--guard-pkg/--guard-app <包名>`。点击前会核对前台应用和点击点附近小区域（ROI）的画面变化（背景播视频不影响静态按钮），一旦发现弹窗遮挡或页面切走就中止点击并返回 `guard_roi_changed` 或 `guard_fg_app_changed`。
+  - 所有会修改手机界面的写操作（`click`、`swipe`、`type`、`key`、`open`、`scroll-to`）自带按设备隔离的跨进程互斥锁（同线程嵌套调用可重入，不会自锁），防止多个子 Agent 同时往同一台手机发点击互相踩踏；等锁超时（默认 `10s`，可用 `AAP_LOCK_TIMEOUT` 调整）返回 `device_busy`。
+- **分流录屏与离线画面异常检测（`aap record`）**：
+  - 支持 `aap record start|stop|status|analyze`。如果后台已经开了 `--stream` 视频流，`record start` 直接从内存帧槽分流写 MP4，同时实时统计页面切换次数、单帧闪烁、纯黑帧和纯白帧（要求亮度均值大于 248 且标准差小于 4，避免把正常的浅色白底页面误报成白屏），整个检测只靠本地像素计算，不消耗大模型视觉 Token；没开后台视频流时自动退回 `scrcpy --record`（或 `adb shell screenrecord`）。已有的 MP4 录像也可以随时跑 `aap record analyze <视频路径>` 做离线分析。
+- **轻量截图与编号点击（`aap snap` / `aap snap --som`）**：真的需要看视觉样式或操作非标准控件时，自动把超高分辨率截图压成几十 KB 的 JPEG；**未传 `--som` 时会彻底跳过 `uiautomator2` 节点树查询和远程调用（RPC），优先读后台视频流的最新内存帧，未开流时直接走轻量的 `adb exec-out screencap -p` 截屏**。加上 `--som` 会在可点击元素上画好 `#1`、`#2` 编号框，AI 直接说点几号就行。支持 `--preset agent`（`540px / quality=60`）、`--preset fast`（`720px / quality=70`）及环境变量 `AAP_SNAP_PRESET` / `AAP_SNAP_MAX_WIDTH` / `AAP_SNAP_QUALITY`。
 - **一键获取系统状态与日志（`aap state` / `notifs` / `logcat`）**：默认输出 3 行精简文本摘要（机型/系统/亮屏、前台页面、真实物理分辨率与方向、通知/报错计数，默认不拉 `logcat` 噪音，需看报错时传 `--log-lines N`）；加上 `--json` 输出完整结构化 JSON。通知解析兼容 Android 16+ 实时进度通知。
 - **环境体检与故障提示（`aap doctor`）**：只读检查 `adb`、设备授权、是否锁屏息屏、动画倍速和厂商点击权限（针对小米、OPPO、vivo、华为给出具体设置路径）；遇到游戏自绘界面、系统禁止截屏（`FLAG_SECURE`）、非公开页面无法直接打开等情况，会直接给出可读的报错原因。
 - **安全唤醒解锁与测试机准备/恢复（`aap unlock` / `aap prep`）**：
@@ -163,17 +171,24 @@ aap state --pkg com.example.app
 aap state --pkg com.example.app --log-lines 10
 aap notifs --pkg com.example.app
 
-# 10. 需要看画面时再截图（不加 --som 直接走轻量 ADB 截屏；--som 会自动画上编号框）
-aap snap --preset fast
+# 10. 需要看画面时再截图（未开流时直接走轻量 ADB 截屏；开了 daemon --stream 直接从内存取最新帧）
+aap snap --preset agent -o /tmp/before.jpg
 aap snap --som --dump-timeout 6
 
-# 11. 提速玩法：单次批量执行（汇总本批截图和总耗时），或开启后台常驻守护进程
+# 11. 防误点校验 + 画面停稳即返并存图（不再硬等 sleep 或多截一次屏）
+aap click --xy 540,1800 --guard-ref /tmp/before.jpg --on-change-out /tmp/changed.jpg --wait-stable -o /tmp/after.jpg
+aap wait --wait-stable --roi 0.0,0.1,1.0,0.8 --max-ms 850 -o /tmp/settled.jpg
+
+# 12. 提速玩法：批量执行、后台常驻 + 视频流、以及分流录屏与离线异常分析
 aap batch --stop-on-opaque -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
-aap daemon start          # 开启后，所有普通单条 aap 命令自动复用后台连接
-aap daemon status --check # 运行中退出码 0，已停止退出码 1（文本与 --json 均生效）
+aap daemon start --stream --stream-max-size 540 --stream-fps 15
+aap daemon status --check # 运行中退出码 0，已停止退出码 1（同时显示活跃视频流和录屏）
+aap record start -o /tmp/flow.mp4
+aap record stop           # 自动返回页面切换、单帧闪烁、纯黑/纯白帧分析结果
+aap record analyze /tmp/flow.mp4
 aap daemon stop
 
-# 12. 测完把手机动画、充电不锁屏和输入法恢复（快照缺失时自动兜底复位 1.0 并还原系统输入法）
+# 13. 测完把手机动画、充电不锁屏和输入法恢复（快照缺失时自动兜底复位 1.0 并还原系统输入法）
 aap prep --restore
 ```
 
@@ -188,21 +203,21 @@ aap prep --restore
 Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
   tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
-  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
+  observe [-i|--all-nodes] [--preset agent|fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
   state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
-  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
+  snap [--som] [--preset agent|fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
 Act:
-  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [-c] [--clickable] [--instance I] [--long]
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
   type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--clear] [--enter] [--restore-ime|--keep-ime]
-  swipe (up|down|left|right) [--id ID|--index N] | swipe --from X1,Y1 --to X2,Y2 [--duration-ms MS]
+  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--id ID|--index N] [--wait-stable] [-o PATH]
   scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--scale R] [--duration-ms MS] [--click]
   key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
-Wait & Batch:
-  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG) [--gone] [--settle|--settle-ms MS] [--timeout S]
+Wait, Record & Batch:
+  wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG|--wait-stable) [--roi x,y,w,h] [--settle] [-o PATH]
+  record (start [-o MP4] [--max-size 540] [--fps 20]|stop|status|analyze MP4)
   batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
-Setup & Speed:
-  doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start|status [--check]|stop)
-Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70
+Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream]|stream|status [--check]|stop)
+Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720
 ```
 
 ---

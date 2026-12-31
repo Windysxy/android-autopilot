@@ -61,10 +61,26 @@ _FLAG_ALIASES = {
     "pin_env": "--pin-env",
     "check": "--check",
     "stop_on_opaque": "--stop-on-opaque",
+    "wait_stable": "--wait-stable",
+    "roi": "--roi",
+    "max_ms": "--max-ms",
+    "mad_threshold": "--mad-threshold",
+    "guard_ref": "--guard-ref",
+    "roi_radius": "--roi-radius",
+    "guard_threshold": "--guard-threshold",
+    "on_change_out": "--on-change-out",
+    "guard_pkg": "--guard-pkg",
+    "guard_app": "--guard-app",
+    "lock_timeout": "--lock-timeout",
+    "out": "--out",
+    "max_size": "--max-size",
+    "fps": "--fps",
+    "analyze": "--analyze",
 }
 
 _FALSE_FLAG_ALIASES = {
     "restore_ime": "--keep-ime",
+    "analyze": "--no-analyze",
 }
 
 _COORD_KEYS = frozenset({"xy", "from_xy", "to_xy", "from", "to"})
@@ -219,22 +235,40 @@ def _safe_top_app(serial: Optional[str]) -> Optional[dict[str, str]]:
     return None
 
 
+_VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".webm", ".m4a", ".avi"})
+
+
 def _extract_step_snapshots(entry: dict[str, Any]) -> list[str]:
     found: list[str] = []
+    cmd = entry.get("cmd")
+    is_record_cmd = isinstance(cmd, list) and bool(cmd) and str(cmd[0]).lower() == "record"
 
     def _add(p: Any) -> None:
-        if isinstance(p, str) and p.strip() and p.strip() not in found:
-            found.append(p.strip())
+        if not isinstance(p, str):
+            return
+        cleaned = p.strip()
+        if not cleaned:
+            return
+        if Path(cleaned).suffix.lower() in _VIDEO_EXTENSIONS:
+            return
+        if cleaned not in found:
+            found.append(cleaned)
 
     data = entry.get("data")
     if isinstance(data, dict):
-        _add(data.get("path"))
+        if not is_record_cmd:
+            _add(data.get("path"))
+        _add(data.get("screenshot"))
+        _add(data.get("on_change_path"))
         snap = data.get("snapshot")
         if isinstance(snap, dict):
             _add(snap.get("path"))
         fb = data.get("fallback_snapshot")
         if isinstance(fb, dict):
             _add(fb.get("path"))
+        ws = data.get("wait_stable")
+        if isinstance(ws, dict):
+            _add(ws.get("path"))
 
     output = entry.get("output")
     if isinstance(output, str) and output:

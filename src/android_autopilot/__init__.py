@@ -1,3 +1,3 @@
 """Android Autopilot: Fast, semantic-first Android automation CLI for AI agents."""
 
-__version__ = "0.3.4"
+__version__ = "0.4.0"
