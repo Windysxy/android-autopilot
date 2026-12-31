@@ -537,10 +537,18 @@ def test_generalization_multi_edittext_ambiguity_and_password_masking(monkeypatc
         def send_keys(self, text, clear=False):
             sent.append(text)
 
+    _ORIGINAL_IME_MEM.pop("DEV1", None)
+    restored_ime_calls = []
     monkeypatch.setattr("android_autopilot.actions.record_original_ime", lambda *_: "orig/.IME")
+    monkeypatch.setattr(
+        "android_autopilot.actions.restore_original_ime",
+        lambda s: restored_ime_calls.append(s) or "orig/.IME",
+    )
     res = perform_type("DEV1", _DevMulti(), content="中文表单")
     assert res["a11y_set_text"] is False
     assert sent == ["中文表单"]
+    assert restored_ime_calls == ["DEV1"]
+    assert res["ime_restored"] == "orig/.IME"
 
     # Password field returning masked bullets should succeed via a11y_set_text without calling send_keys
     class _PwdSel:

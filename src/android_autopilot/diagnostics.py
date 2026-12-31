@@ -127,6 +127,51 @@ def is_solid_black_image(img: Any) -> bool:
     return all(lo == 0 and hi == 0 for lo, hi in extrema)
 
 
+def parse_keyguard_state(output: str) -> dict[str, Any]:
+    """Parse wakefulness, keyguard showing state, credential type, and trust lock flag from dumpsys output."""
+    wakefulness = "Unknown"
+    keyguard_showing = False
+    credential_type: Optional[str] = None
+    device_locked: Optional[bool] = None
+
+    for raw_ln in (output or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if "mWakefulness=" in ln:
+            wakefulness = ln.split("mWakefulness=", 1)[1].strip()
+        if "showing=true" in ln.lower():
+            keyguard_showing = True
+        elif "showing=false" in ln.lower():
+            keyguard_showing = False
+        cred_match = re.search(r"CredentialType:\s*([A-Za-z0-9_]+)", ln, re.IGNORECASE)
+        if cred_match:
+            credential_type = cred_match.group(1).strip().upper()
+        locked_match = re.search(r"deviceLocked\s*=\s*(\d+|true|false)", ln, re.IGNORECASE)
+        if locked_match:
+            val = locked_match.group(1).lower()
+            device_locked = val in ("1", "true")
+
+    if credential_type == "NONE" or device_locked is False:
+        keyguard_secure = False
+    elif credential_type is not None and device_locked is True:
+        keyguard_secure = True
+    elif credential_type is not None:
+        keyguard_secure = True
+    elif device_locked is True:
+        keyguard_secure = True
+    else:
+        keyguard_secure = True
+
+    return {
+        "wakefulness": wakefulness,
+        "keyguard_showing": keyguard_showing,
+        "credential_type": credential_type,
+        "device_locked": device_locked,
+        "keyguard_secure": keyguard_secure,
+    }
+
+
 def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     checks: dict[str, Any] = {}
@@ -217,7 +262,9 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
         "settings get global animator_duration_scale; "
         "settings get global stay_on_while_plugged_in; "
         "dumpsys power | grep -m1 'mWakefulness='; "
-        "dumpsys window policy | grep -m1 -E 'showing=|isStatusBarKeyguard|mDreamingLockscreen'"
+        "dumpsys window policy | grep -m1 -E 'showing=|isStatusBarKeyguard|mDreamingLockscreen'; "
+        "dumpsys lock_settings 2>/dev/null | grep -m1 'CredentialType:'; "
+        "dumpsys trust 2>/dev/null | grep -m1 'deviceLocked='"
     )
     meta = run_adb(["shell", prop_cmd], serial=resolved, check=False)
     lines = [ln.strip() for ln in meta.stdout.splitlines()]
@@ -229,13 +276,13 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
     mi_os = lines[5] if len(lines) > 5 else ""
     anim_scale = lines[6] if len(lines) > 6 else ""
     stay_on = lines[7] if len(lines) > 7 else ""
-    wakefulness = "Unknown"
-    keyguard_locked = False
-    for ln in lines[8:]:
-        if "mWakefulness=" in ln:
-            wakefulness = ln.split("mWakefulness=", 1)[1].strip()
-        if "showing=true" in ln.lower():
-            keyguard_locked = True
+    kg = parse_keyguard_state("\n".join(lines[8:]))
+    wakefulness = kg["wakefulness"]
+    keyguard_showing = kg["keyguard_showing"]
+    credential_type = kg["credential_type"]
+    keyguard_secure = kg["keyguard_secure"]
+    device_locked_flag = kg["device_locked"]
+    keyguard_locked = bool(keyguard_showing and keyguard_secure)
 
     sdk_int = int(sdk_str) if sdk_str.isdigit() else 0
     checks["device_info"] = {
@@ -246,7 +293,10 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
         "sdk": sdk_int,
         "oem_os": mi_os or None,
         "wakefulness": wakefulness,
+        "keyguard_showing": keyguard_showing,
         "keyguard_locked": keyguard_locked,
+        "credential_type": credential_type,
+        "keyguard_secure": keyguard_secure,
         "animator_duration_scale": anim_scale,
         "stay_on_while_plugged_in": stay_on,
     }
@@ -265,17 +315,31 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
             {
                 "code": "screen_asleep",
                 "message": f"Device screen is currently {wakefulness}.",
-                "hint": "Run `aap key wakeup` (and ask the user to unlock if a PIN/biometric lock is set).",
+                "hint": "Run `aap key wakeup` (auto-dismisses non-secure swipe lockscreens; only ask the user if a PIN/password lock is set).",
             }
         )
-    if keyguard_locked:
-        warnings.append(
-            {
-                "code": "device_locked",
-                "message": "Device lockscreen/keyguard appears active.",
-                "hint": "If secured by PIN/fingerprint, ask the user to unlock the device before running UI automation.",
-            }
-        )
+    if keyguard_showing:
+        if keyguard_secure:
+            warnings.append(
+                {
+                    "code": "device_locked",
+                    "message": f"Device lockscreen/keyguard is secured and locked (credential_type={credential_type or 'unknown'}).",
+                    "hint": "Ask the user to unlock the device with their PIN/password/biometric before running UI automation.",
+                }
+            )
+        else:
+            cred_desc = (
+                f"credential_type={credential_type}, deviceLocked=0"
+                if device_locked_flag is False and credential_type and credential_type != "NONE"
+                else f"credential_type={credential_type or 'NONE'}"
+            )
+            warnings.append(
+                {
+                    "code": "swipe_lockscreen_showing",
+                    "message": f"Non-secure swipe lockscreen/curtain is active ({cred_desc}).",
+                    "hint": "Run `aap key unlock` or `aap prep` to dismiss the swipe lockscreen automatically (do NOT ask the user to unlock).",
+                }
+            )
 
     if anim_scale not in ("0", "0.0"):
         warnings.append(
@@ -290,8 +354,8 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
         warnings.append(
             {
                 "code": "stay_awake_disabled",
-                "message": "USB stay-awake is disabled; device may sleep mid-session.",
-                "hint": "Run `aap prep` to keep the screen awake while plugged in over USB.",
+                "message": "Stay-awake while plugged in is disabled; device may sleep mid-session.",
+                "hint": "Run `aap prep` to enable stay-awake across AC/USB/wireless power (`svc power stayon true`).",
             }
         )
 

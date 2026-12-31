@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
 from .device import (
     get_cached_anim_scale,
     get_cached_window_size,
+    invalidate_u2,
     record_original_ime,
     restore_original_ime,
     run_adb,
@@ -23,10 +25,15 @@ from .diagnostics import (
 )
 from .inspect import get_top_activity
 from .ui_tree import (
+    DEFAULT_DUMP_TIMEOUT,
+    HierarchyTimeoutError,
     UiElement,
     compute_tree_quality,
+    dump_hierarchy_bounded,
+    extract_visible_node_signatures,
     find_cached_element,
     find_clickable_ancestor_bounds,
+    get_default_dump_timeout,
     parse_hierarchy_with_meta,
     save_tree_cache,
 )
@@ -50,11 +57,16 @@ def dump_ui_tree_detailed(
     include_offscreen: bool = False,
     include_occluded: bool = False,
     settle_ms: int = 0,
+    dump_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     scale = _clamp_scale(timeout_scale)
     screen_size = get_cached_window_size(serial, d)
     if settle_ms > 0:
-        _wait_hierarchy_settled(d, settle_ms=settle_ms, timeout_scale=scale)
+        try:
+            _wait_hierarchy_settled(d, settle_ms=settle_ms, timeout_scale=scale, dump_timeout=dump_timeout)
+        except HierarchyTimeoutError:
+            invalidate_u2(serial or getattr(d, "serial", None))
+            raise
 
     last_exc: Optional[Exception] = None
     xml_content = ""
@@ -72,7 +84,10 @@ def dump_ui_tree_detailed(
 
     while True:
         try:
-            xml_content = d.dump_hierarchy(compressed=compressed)
+            xml_content = dump_hierarchy_bounded(d, compressed=compressed, timeout=dump_timeout)
+        except HierarchyTimeoutError:
+            invalidate_u2(serial or getattr(d, "serial", None))
+            raise
         except Exception as exc:
             last_exc = exc
             xml_content = ""
@@ -156,6 +171,7 @@ def dump_ui_tree(
     retries: int = 1,
     include_offscreen: bool = False,
     include_occluded: bool = False,
+    dump_timeout: Optional[float] = None,
 ) -> tuple[list[UiElement], list[dict[str, str]]]:
     res = dump_ui_tree_detailed(
         serial,
@@ -167,6 +183,7 @@ def dump_ui_tree(
         retries=retries,
         include_offscreen=include_offscreen,
         include_occluded=include_occluded,
+        dump_timeout=dump_timeout,
     )
     return res["elements"], res["warnings"]
 
@@ -387,6 +404,7 @@ def _resolve_semantic_target(
     instance: Optional[int] = None,
     wait_timeout: float = 3.0,
     poll_interval: float = 0.10,
+    screen_size: Optional[tuple[int, int]] = None,
 ) -> tuple[Optional[Any], Optional[tuple[int, int, int, int]]]:
     """Resolve the best matching selector (and its initial rect in 1 RPC when visible).
 
@@ -450,7 +468,11 @@ def _resolve_semantic_target(
                 # ancestor (skips non-clickable section headers sitting above clickable list rows!)
                 if prefer_clickable or clickable_only:
                     try:
-                        xml = d.dump_hierarchy(compressed=False)
+                        xml = dump_hierarchy_bounded(
+                            d,
+                            compressed=False,
+                            timeout=min(get_default_dump_timeout(), 4.0),
+                        )
                         anc = find_clickable_ancestor_bounds(
                             xml,
                             text=text,
@@ -458,6 +480,8 @@ def _resolve_semantic_target(
                             label=label,
                             resource_id=resource_id,
                             contains=contains,
+                            screen_w=screen_size[0] if screen_size else None,
+                            screen_h=screen_size[1] if screen_size else None,
                         )
                         if anc is not None:
                             return None, (anc[0], anc[1], anc[2], anc[3])
@@ -473,6 +497,27 @@ def _resolve_semantic_target(
         time.sleep(poll_interval)
 
 
+def _call_bounded(fn: Callable[[], Any], timeout: float) -> tuple[bool, Any]:
+    """Run a potentially blocking u2 RPC call on a daemon thread with a strict timeout."""
+    result: list[Any] = []
+    error: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            result.append(fn())
+        except BaseException as exc:  # noqa: BLE001
+            error.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(max(0.05, float(timeout)))
+    if t.is_alive():
+        return False, None
+    if error:
+        raise error[0]
+    return True, result[0] if result else None
+
+
 def _wait_input_focused(
     d: Any,
     sel: Any = None,
@@ -484,36 +529,68 @@ def _wait_input_focused(
     """Poll until the target (or any editable) field reports `focused=True`.
 
     Returns True as soon as focus is observed (often <60ms on fast devices) and
-    falls back cleanly to False on timeout for custom views that omit focus flags.
+    falls back cleanly to False on timeout (or if u2 RPC stalls) for custom views
+    that omit focus flags or live video surfaces.
     """
+    if d is None and sel is None:
+        return False
+    rpc_cap = max(0.05, min(float(timeout), 1.5))
     deadline = clock_fn() + max(poll_interval, timeout)
     while True:
+        remaining = max(0.05, min(rpc_cap, deadline - clock_fn()))
         if sel is not None:
             try:
-                info = sel.info
+                done, info = _call_bounded(lambda: sel.info, remaining)
+                if not done:
+                    return False
                 if isinstance(info, dict) and info.get("focused"):
                     return True
             except Exception:
                 # Clicking a search-bar trigger often navigates to a new EditText screen;
                 # fall through to check global focused widget instead of skipping it.
                 pass
-        try:
-            if d(focused=True).exists:
-                return True
-        except Exception:
-            pass
+        if d is not None:
+            try:
+                done, exists = _call_bounded(lambda: bool(d(focused=True).exists), remaining)
+                if not done:
+                    return False
+                if exists:
+                    return True
+            except Exception:
+                pass
         if clock_fn() >= deadline:
             return False
         sleep_fn(poll_interval)
 
 
-def _hierarchy_digest(d: Any) -> Optional[str]:
+def _hierarchy_digest(d: Any, dump_timeout: Optional[float] = None) -> Optional[str]:
     try:
-        xml = d.dump_hierarchy(compressed=True)
+        t_bound = dump_timeout if dump_timeout is not None else min(get_default_dump_timeout(), 4.0)
+        xml = dump_hierarchy_bounded(d, compressed=True, timeout=t_bound)
+    except HierarchyTimeoutError:
+        raise
     except Exception:
         return None
     if not xml:
         return None
+    return hashlib.sha1(xml.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _visible_nodes_signature(
+    d: Any,
+    dump_timeout: Optional[float] = None,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> Optional[Any]:
+    try:
+        t_bound = dump_timeout if dump_timeout is not None else min(get_default_dump_timeout(), 4.0)
+        xml = dump_hierarchy_bounded(d, compressed=False, timeout=t_bound)
+    except Exception:
+        return None
+    if not xml:
+        return None
+    sigs = extract_visible_node_signatures(xml, exclude_system_ui=True, screen_size=screen_size)
+    if sigs:
+        return sigs
     return hashlib.sha1(xml.encode("utf-8", errors="ignore")).hexdigest()
 
 
@@ -522,6 +599,7 @@ def _wait_hierarchy_settled(
     settle_ms: int,
     timeout_scale: float = 1.0,
     max_wait: Optional[float] = None,
+    dump_timeout: Optional[float] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.perf_counter,
 ) -> tuple[bool, float]:
@@ -540,7 +618,7 @@ def _wait_hierarchy_settled(
     step = min(target_quiet, max(0.08, target_quiet / 2.0))
     cap = max_wait if max_wait is not None else max(target_quiet * 4.0, 1.5 * scale)
     deadline = t0 + cap
-    prev_digest = _hierarchy_digest(d)
+    prev_digest = _hierarchy_digest(d, dump_timeout=dump_timeout)
     stable_since = clock_fn()
 
     while clock_fn() < deadline:
@@ -551,7 +629,7 @@ def _wait_hierarchy_settled(
         if remaining_cap <= 1e-6:
             break
         sleep_fn(min(step, remaining_quiet, remaining_cap))
-        curr_digest = _hierarchy_digest(d)
+        curr_digest = _hierarchy_digest(d, dump_timeout=dump_timeout)
         if curr_digest is not None and curr_digest == prev_digest:
             if (clock_fn() - stable_since) >= target_quiet - 1e-6:
                 return True, round((clock_fn() - t0) * 1000, 1)
@@ -614,6 +692,7 @@ def perform_click(
     if d is None:
         raise RuntimeError("uiautomator2 connection required for semantic selectors")
 
+    win_size = get_cached_window_size(serial, d)
     sel, initial_rect = _resolve_semantic_target(
         d,
         text=text,
@@ -625,6 +704,7 @@ def perform_click(
         clickable_only=clickable_only,
         instance=instance,
         wait_timeout=effective_wait,
+        screen_size=win_size,
     )
     if sel is None and initial_rect is None:
         raise RuntimeError(
@@ -633,7 +713,6 @@ def perform_click(
             f"contains={contains}, clickable={clickable_only}, instance={instance})"
         )
 
-    win_size = get_cached_window_size(serial, d)
     anim_scale = get_cached_anim_scale(serial)
 
     if sel is None and initial_rect is not None:
@@ -683,15 +762,16 @@ def perform_click(
 
 def perform_type(
     serial: str,
-    d: "u2.Device",
+    d: Optional["u2.Device"],
     content: str,
     index: Optional[int] = None,
     resource_id: Optional[str] = None,
     text: Optional[str] = None,
     label: Optional[str] = None,
+    xy: Optional[tuple[int, int]] = None,
     clear: bool = False,
     enter: bool = False,
-    restore_ime: bool = False,
+    restore_ime: bool = True,
     use_ime: bool = False,
     wait_timeout: float = 3.0,
     timeout_scale: float = 1.0,
@@ -700,7 +780,20 @@ def perform_type(
     scale = _clamp_scale(timeout_scale)
     focus_confirmed: Optional[bool] = None
 
-    if index is not None or resource_id is not None or text is not None or label is not None:
+    if xy is not None:
+        perform_click(
+            serial,
+            d,
+            xy=xy,
+            wait_timeout=wait_timeout,
+            timeout_scale=scale,
+        )
+        if d is not None:
+            focus_confirmed = _wait_input_focused(d, sel=None, timeout=1.5 * scale)
+        else:
+            time.sleep(0.25 * scale)
+            focus_confirmed = False
+    elif index is not None or resource_id is not None or text is not None or label is not None:
         perform_click(
             serial,
             d,
@@ -713,7 +806,7 @@ def perform_type(
         )
         focus_sel = (
             _build_selector(d, text=text or label, resource_id=resource_id)
-            if (resource_id is not None or text is not None or label is not None)
+            if (d is not None and (resource_id is not None or text is not None or label is not None))
             else None
         )
         focus_confirmed = _wait_input_focused(d, sel=focus_sel, timeout=1.5 * scale)
@@ -729,7 +822,7 @@ def perform_type(
         if res.returncode == 0 and "INJECT_EVENTS" not in (res.stderr or ""):
             used_ascii_fast_path = True
 
-    if not used_ascii_fast_path and not use_ime:
+    if not used_ascii_fast_path and not use_ime and d is not None:
         # Fast path 2: native Accessibility ACTION_SET_TEXT (supports Chinese/Unicode,
         # never installs AdbKeyboard.apk, and never switches the user's system IME!)
         explicitly_targeted = any(v is not None for v in (index, resource_id, text, label))
@@ -744,11 +837,15 @@ def perform_type(
             d(focused=True),
         ]
         # Only fall back to an unfocused EditText when it is unambiguous (single EditText on screen)
-        # or when the caller explicitly clicked a target field right above — never guess field #0 on multi-input forms!
+        # or when the caller explicitly clicked a semantic/index target field right above — never guess
+        # field #0 on multi-input forms (especially when focusing via raw `--xy` on a custom view)!
         any_edit = d(classNameMatches=".*EditText.*")
         try:
             edit_count = getattr(any_edit, "count", None)
-            if explicitly_targeted or edit_count == 1 or (edit_count is None and getattr(any_edit, "exists", False)):
+            if xy is not None and not explicitly_targeted:
+                if edit_count == 1:
+                    candidates.append(any_edit)
+            elif explicitly_targeted or edit_count == 1 or (edit_count is None and getattr(any_edit, "exists", False)):
                 candidates.append(any_edit)
         except Exception:
             pass
@@ -773,6 +870,10 @@ def perform_type(
                 continue
 
     if not used_ascii_fast_path and not used_a11y_set_text:
+        if d is None:
+            raise RuntimeError(
+                "uiautomator2 connection required for non-ASCII / clear / IME typing when ADB ASCII fast path is unavailable."
+            )
         record_original_ime(serial)
         try:
             if clear:
@@ -938,10 +1039,25 @@ def scroll_to_element(
     container_index: Optional[int] = None,
     serial: Optional[str] = None,
     timeout_scale: float = 1.0,
+    scale: float = 0.6,
+    duration_ms: Optional[int] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    scale = _clamp_scale(timeout_scale)
+    t_scale = _clamp_scale(timeout_scale)
+    swipe_scale = max(0.1, min(0.95, float(scale)))
+    swipe_steps = 18
+
+    win_size: Optional[tuple[int, int]] = None
+    if serial:
+        win_size = get_cached_window_size(serial, d)
+    elif hasattr(d, "window_size"):
+        try:
+            ws = d.window_size()
+            if ws and len(ws) == 2:
+                win_size = (int(ws[0]), int(ws[1]))
+        except Exception:
+            win_size = None
 
     def _find_now() -> tuple[Optional[Any], Optional[tuple[int, int, int, int]]]:
         if click_found or clickable_only or label is not None:
@@ -955,27 +1071,50 @@ def scroll_to_element(
                 prefer_clickable=click_found or clickable_only,
                 clickable_only=clickable_only,
                 wait_timeout=0.0,
+                screen_size=win_size,
             )
         sel = _build_selector(d, text=text, resource_id=resource_id, desc=desc, contains=contains)
         if sel.exists:
             return sel, _read_selector_rect(sel)
         return None, None
 
-    prev_digest: Optional[str] = None
+    prev_sig: Optional[Any] = None
     unchanged_swipes = 0
+    pending_found: Optional[tuple[Optional[Any], Optional[tuple[int, int, int, int]]]] = None
 
     for attempt in range(max_swipes + 1):
-        found_sel, found_rect = _find_now()
+        if pending_found is not None:
+            found_sel, found_rect = pending_found
+            pending_found = None
+        else:
+            found_sel, found_rect = _find_now()
+
         if found_sel is not None or found_rect is not None:
             if click_found:
-                win_size = get_cached_window_size(serial, d) if serial else None
+                if found_sel is None and found_rect is not None:
+                    if not _rect_is_usable(found_rect, screen_size=win_size):
+                        perform_swipe(
+                            d,
+                            direction=direction,
+                            scale=0.25,
+                            steps=swipe_steps,
+                            serial=serial,
+                            index=container_index,
+                            resource_id=container_id,
+                            duration_ms=duration_ms,
+                        )
+                        sleep_fn(0.2 * t_scale)
+                        re_sel, re_rect = _find_now()
+                        if re_sel is not None or re_rect is not None:
+                            found_sel, found_rect = re_sel, re_rect
+
                 if found_sel is None and found_rect is not None:
                     cx, cy = _rect_center(found_rect)
                 else:
                     cx, cy = _wait_bounds_stable(
                         found_sel,
                         poll_interval=0.08,
-                        max_wait=1.5 * scale,
+                        max_wait=1.5 * t_scale,
                         screen_size=win_size,
                         initial_rect=found_rect,
                         sleep_fn=sleep_fn,
@@ -984,6 +1123,8 @@ def scroll_to_element(
                     _adb_tap(serial, cx, cy)
                 elif found_sel is not None:
                     found_sel.click()
+                elif d is not None and (cx > 0 or cy > 0):
+                    d.click(cx, cy)
             return {
                 "ok": True,
                 "found": True,
@@ -993,35 +1134,44 @@ def scroll_to_element(
             }
 
         if attempt < max_swipes:
-            if prev_digest is None:
-                prev_digest = _hierarchy_digest(d)
+            if prev_sig is None:
+                prev_sig = _visible_nodes_signature(d, screen_size=win_size)
             perform_swipe(
                 d,
                 direction=direction,
-                scale=0.6,
+                scale=swipe_scale,
+                steps=swipe_steps,
                 serial=serial,
                 index=container_index,
                 resource_id=container_id,
+                duration_ms=duration_ms,
             )
-            sleep_fn(0.25 * scale)
+            sleep_fn(0.25 * t_scale)
             s_now, r_now = _find_now()
             if s_now is not None or r_now is not None:
+                pending_found = (s_now, r_now)
                 continue
 
-            curr_digest = _hierarchy_digest(d)
-            settle_deadline = time.perf_counter() + 0.9 * scale
-            while curr_digest is not None and time.perf_counter() < settle_deadline:
+            curr_sig = _visible_nodes_signature(d, screen_size=win_size)
+            found_during_settle = False
+            settle_deadline = time.perf_counter() + 0.9 * t_scale
+            while curr_sig is not None and time.perf_counter() < settle_deadline:
                 s_chk, r_chk = _find_now()
                 if s_chk is not None or r_chk is not None:
+                    pending_found = (s_chk, r_chk)
+                    found_during_settle = True
                     break
                 sleep_fn(0.12)
-                next_digest = _hierarchy_digest(d)
-                if next_digest == curr_digest:
+                next_sig = _visible_nodes_signature(d, screen_size=win_size)
+                if next_sig == curr_sig:
                     break
-                curr_digest = next_digest
+                curr_sig = next_sig
 
-            if curr_digest is not None and prev_digest is not None:
-                if curr_digest == prev_digest:
+            if found_during_settle:
+                continue
+
+            if curr_sig is not None and prev_sig is not None:
+                if curr_sig == prev_sig:
                     unchanged_swipes += 1
                     if unchanged_swipes >= 2:
                         raise RuntimeError(
@@ -1030,7 +1180,7 @@ def scroll_to_element(
                         )
                 else:
                     unchanged_swipes = 0
-                prev_digest = curr_digest
+                prev_sig = curr_sig
 
     raise RuntimeError(
         f"Element not found after {max_swipes} swipes "
@@ -1121,8 +1271,18 @@ def wait_for_condition(
         sleep_fn(poll_interval)
 
 
-def open_target(serial: str, d: "u2.Device", target: str) -> dict[str, Any]:
+def open_target(
+    serial: str,
+    d: Optional["u2.Device"],
+    target: str,
+    cold: bool = False,
+    restart: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
+    should_stop = bool(cold or restart)
+    wait_sec = 0.8 if restart else 0.3
+
     if "://" in target:
         res = run_adb(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", target], serial=serial, check=False)
         diag = detect_non_exported_error(res.stderr, res.stdout)
@@ -1130,39 +1290,79 @@ def open_target(serial: str, d: "u2.Device", target: str) -> dict[str, Any]:
             raise RuntimeError(f"[{diag['code']}] {diag['message']} Hint: {diag['hint']}")
         if res.returncode != 0:
             raise RuntimeError(f"Failed to open deeplink {target}: {(res.stderr or res.stdout).strip()}")
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "mode": "deeplink",
             "target": target,
+            "cold_launch": False,
+            "restarted": False,
             "output": res.stdout.strip(),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if should_stop:
+            payload["warnings"] = [
+                {
+                    "code": "cold_restart_ignored_for_deeplink",
+                    "message": "Skipped force-stop for deeplink URL because package name cannot be inferred from URI.",
+                    "hint": "Launch the target package or `pkg/.Activity` with `--cold` / `--restart` first if a clean cold start is required.",
+                }
+            ]
+        return payload
+
     if "/" in target:
+        pkg = target.split("/", 1)[0]
+        if should_stop and pkg:
+            run_adb(["shell", "am", "force-stop", pkg], serial=serial, check=False)
+            sleep_fn(wait_sec)
         res = run_adb(["shell", "am", "start", "-n", target], serial=serial, check=False)
         diag = detect_non_exported_error(res.stderr, res.stdout)
         if diag:
             raise RuntimeError(f"[{diag['code']}] {diag['message']} Hint: {diag['hint']}")
         if res.returncode != 0 or "Error:" in res.stderr or "Exception" in res.stderr:
             raise RuntimeError(f"Failed to start component {target}: {(res.stderr or res.stdout).strip()}")
-        return {
+        payload = {
             "ok": True,
             "mode": "component",
             "target": target,
+            "cold_launch": should_stop,
+            "restarted": bool(restart),
             "output": res.stdout.strip(),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if should_stop:
+            payload["force_stopped"] = pkg
+        return payload
+
+    if should_stop:
+        run_adb(["shell", "am", "force-stop", target], serial=serial, check=False)
+        sleep_fn(wait_sec)
+    if d is None:
+        raise RuntimeError("uiautomator2 connection required to launch package")
     d.app_start(target)
-    return {
+    payload = {
         "ok": True,
         "mode": "package",
         "target": target,
+        "cold_launch": should_stop,
+        "restarted": bool(restart),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if should_stop:
+        payload["force_stopped"] = target
+    return payload
 
 
 def press_key(serial: str, d: Optional["u2.Device"], key: str) -> dict[str, Any]:
+    from .setup_device import dismiss_non_secure_keyguard
+
     t0 = time.perf_counter()
     normalized = key.lower()
+    if normalized == "unlock":
+        res = dismiss_non_secure_keyguard(serial)
+        res["key"] = normalized
+        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return res
+
     keycode = KEYCODE_MAP.get(normalized)
     if keycode:
         res = run_adb(["shell", "input", "keyevent", keycode], serial=serial, check=False)
@@ -1172,8 +1372,13 @@ def press_key(serial: str, d: Optional["u2.Device"], key: str) -> dict[str, Any]
     else:
         res = run_adb(["shell", "input", "keyevent", key.upper()], serial=serial, check=False)
         _check_input_result(serial, res)
-    return {
+
+    payload: dict[str, Any] = {
         "ok": True,
         "key": normalized,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if normalized == "wakeup":
+        payload["keyguard"] = dismiss_non_secure_keyguard(serial, send_wakeup=False)
+        payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return payload

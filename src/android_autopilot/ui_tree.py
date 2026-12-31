@@ -1,12 +1,188 @@
 from __future__ import annotations
 
+import inspect
 import json
+import math
+import os
 import re
+import socket
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+DEFAULT_DUMP_TIMEOUT: float = 6.0
+
+
+class HierarchyTimeoutError(TimeoutError):
+    """Raised when UI hierarchy dump exceeds the bounded timeout."""
+
+    def __init__(self, timeout: float, message: Optional[str] = None) -> None:
+        self.timeout: float = float(timeout)
+        self.code: str = "hierarchy_timeout"
+        msg = message or (
+            f"UI hierarchy dump timed out after {self.timeout:.1f}s "
+            "(likely video, live stream, or high-FPS surface)."
+        )
+        super().__init__(msg)
+
+
+def get_default_dump_timeout() -> float:
+    """Read default dump timeout from AAP_DUMP_TIMEOUT (positive finite float), else DEFAULT_DUMP_TIMEOUT."""
+    raw = (os.environ.get("AAP_DUMP_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_DUMP_TIMEOUT
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (HierarchyTimeoutError, TimeoutError, socket.timeout)):
+        return True
+    try:
+        from uiautomator2.exceptions import HTTPTimeoutError
+
+        if isinstance(exc, HTTPTimeoutError):
+            return True
+    except Exception:
+        pass
+    msg = str(exc).lower()
+    return "timed out" in msg or "timeout" in msg
+
+
+def _is_u2_recoverable_disconnect(exc: BaseException) -> bool:
+    """Return True for non-timeout uiautomator2 server crash/disconnect errors eligible for one restart."""
+    if _is_timeout_exception(exc):
+        return False
+    try:
+        from uiautomator2.exceptions import HTTPError, UiAutomationNotConnectedError
+
+        return isinstance(exc, (UiAutomationNotConnectedError, HTTPError))
+    except Exception:
+        return False
+
+
+def dump_hierarchy_bounded(
+    d: Any,
+    compressed: bool = False,
+    max_depth: Optional[int] = None,
+    timeout: Optional[float] = None,
+) -> str:
+    """Dump Android UI hierarchy XML with a strict upper bound on wait time.
+
+    For real uiautomator2 Device instances, invokes `uiautomator2.core._jsonrpc_call`
+    directly to bypass uiautomator2's 300s default HTTP timeout and its automatic
+    timeout-triggered restart loop. On genuine non-timeout disconnect/crash errors
+    (`UiAutomationNotConnectedError` or non-timeout `HTTPError`), performs at most
+    one `stop_uiautomator()` + `start_uiautomator()` recovery and single retry.
+    For mock or custom device objects, runs `d.dump_hierarchy(...)` in a daemon thread
+    and raises `HierarchyTimeoutError` immediately if it does not finish within `timeout`.
+    """
+    eff_timeout = get_default_dump_timeout() if timeout is None else float(timeout)
+    if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+        eff_timeout = get_default_dump_timeout()
+
+    dev = getattr(d, "_dev", None)
+    port = getattr(d, "_device_server_port", None)
+    if dev is not None and isinstance(port, int) and not isinstance(port, bool):
+        import uiautomator2.core as u2_core
+
+        eff_max_depth = max_depth
+        if eff_max_depth is None:
+            settings = getattr(d, "settings", None)
+            if settings is not None:
+                try:
+                    eff_max_depth = settings["max_depth"]
+                except Exception:
+                    eff_max_depth = 50
+            else:
+                eff_max_depth = 50
+
+        def _rpc_once() -> str:
+            res = u2_core._jsonrpc_call(
+                dev,
+                port,
+                "dumpWindowHierarchy",
+                [compressed, eff_max_depth],
+                timeout=eff_timeout,
+                print_request=False,
+            )
+            return "" if res is None else str(res)
+
+        try:
+            return _rpc_once()
+        except HierarchyTimeoutError:
+            raise
+        except Exception as exc:
+            if _is_timeout_exception(exc):
+                raise HierarchyTimeoutError(eff_timeout) from exc
+            stop_fn = getattr(d, "stop_uiautomator", None)
+            start_fn = getattr(d, "start_uiautomator", None)
+            if _is_u2_recoverable_disconnect(exc) and callable(stop_fn) and callable(start_fn):
+                try:
+                    stop_fn()
+                except Exception:
+                    pass
+                start_fn()
+                try:
+                    return _rpc_once()
+                except HierarchyTimeoutError:
+                    raise
+                except Exception as retry_exc:
+                    if _is_timeout_exception(retry_exc):
+                        raise HierarchyTimeoutError(eff_timeout) from retry_exc
+                    raise
+            raise
+
+    result_box: list[str] = []
+    error_box: list[BaseException] = []
+    done = threading.Event()
+
+    def _invoke_dump() -> Any:
+        fn = d.dump_hierarchy
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs: dict[str, Any] = {}
+            if "compressed" in params or has_varkw:
+                kwargs["compressed"] = compressed
+            if max_depth is not None and ("max_depth" in params or has_varkw):
+                kwargs["max_depth"] = max_depth
+            return fn(**kwargs)
+        except (TypeError, ValueError):
+            try:
+                return fn(compressed=compressed)
+            except TypeError:
+                return fn()
+
+    def _worker() -> None:
+        try:
+            val = _invoke_dump()
+            result_box.append("" if val is None else str(val))
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    if not done.wait(timeout=eff_timeout):
+        raise HierarchyTimeoutError(eff_timeout)
+    if error_box:
+        exc = error_box[0]
+        if isinstance(exc, HierarchyTimeoutError):
+            raise exc
+        if _is_timeout_exception(exc):
+            raise HierarchyTimeoutError(eff_timeout) from exc
+        raise exc
+    return result_box[0] if result_box else ""
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -667,6 +843,94 @@ def parse_hierarchy_xml(
     return elements
 
 
+def extract_visible_node_signatures(
+    xml_content: str,
+    exclude_system_ui: bool = True,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> tuple[str, ...]:
+    """Extract ordered, deduplicated signatures of visible semantic nodes in XML.
+
+    Useful for detecting whether a lazy-loaded list (e.g. Jetpack Compose LazyColumn /
+    RecyclerView) actually changed visible content after a scroll gesture.
+    """
+    if not xml_content or not xml_content.strip():
+        return ()
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError:
+        return ()
+
+    eff_screen: Optional[tuple[int, int]] = (
+        screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else None
+    )
+    if eff_screen is None:
+        ref_w, ref_h = 0, 0
+        for top in list(root):
+            if top.tag == "node" and len(list(top)) > 0:
+                tb = parse_bounds(top.attrib.get("bounds", ""))
+                if tb:
+                    ref_w = max(ref_w, tb[2])
+                    ref_h = max(ref_h, tb[3])
+        if ref_w > 0 and ref_h > 0:
+            eff_screen = (ref_w, ref_h)
+
+    seen: set[str] = set()
+    signatures: list[str] = []
+    for node in root.iter("node"):
+        attrib = node.attrib
+        if exclude_system_ui and attrib.get("package") == "com.android.systemui":
+            continue
+        b = parse_bounds(attrib.get("bounds", ""))
+        if not b:
+            continue
+        if b[2] <= 0 or b[3] <= 0:
+            continue
+        if eff_screen is not None and _is_offscreen(b, eff_screen):
+            continue
+
+        res_id = (attrib.get("resource-id") or "").strip()
+        text = (attrib.get("text") or "").strip()
+        desc = (attrib.get("content-desc") or "").strip()
+        if not (res_id or text or desc):
+            continue
+
+        cls = (attrib.get("class") or "").strip()
+        cls_short = cls.rsplit(".", 1)[-1] if cls else ""
+        sig = f"{res_id}|{text}|{desc}|{cls_short}"
+        if sig not in seen:
+            seen.add(sig)
+            signatures.append(sig)
+
+    return tuple(signatures)
+
+
+def _usable_clickable_bounds(
+    bounds: Optional[list[int]],
+    screen_w: Optional[int],
+    screen_h: Optional[int],
+) -> Optional[list[int]]:
+    """Validate and optionally clip clickable bounds to the visible viewport."""
+    if not bounds:
+        return None
+    x1, y1, x2, y2 = bounds
+    if (x2 - x1) < 4 or (y2 - y1) < 4:
+        return None
+    if x2 <= 0 or y2 <= 0:
+        return None
+
+    if screen_w is not None and screen_h is not None and screen_w > 0 and screen_h > 0:
+        if x1 >= screen_w or y1 >= screen_h:
+            return None
+        cx1 = max(0, min(screen_w, x1))
+        cy1 = max(0, min(screen_h, y1))
+        cx2 = max(0, min(screen_w, x2))
+        cy2 = max(0, min(screen_h, y2))
+        if (cx2 - cx1) < 4 or (cy2 - cy1) < 4:
+            return None
+        return [cx1, cy1, cx2, cy2]
+    return [x1, y1, x2, y2]
+
+
 def find_clickable_ancestor_bounds(
     xml_content: str,
     text: Optional[str] = None,
@@ -674,8 +938,10 @@ def find_clickable_ancestor_bounds(
     label: Optional[str] = None,
     resource_id: Optional[str] = None,
     contains: bool = False,
+    screen_w: Optional[int] = None,
+    screen_h: Optional[int] = None,
 ) -> Optional[list[int]]:
-    """Find the first matching node in XML that is itself clickable or sits inside a clickable ancestor."""
+    """Find the first matching node in XML that is itself clickable or sits inside a usable clickable ancestor."""
     if not xml_content or not xml_content.strip():
         return None
     try:
@@ -709,7 +975,8 @@ def find_clickable_ancestor_bounds(
         if node.tag == "node":
             b = parse_bounds(node.attrib.get("bounds", ""))
             is_click = node.attrib.get("clickable") == "true"
-            own_clickable = b if (is_click and b) else clickable_ancestor
+            usable_b = _usable_clickable_bounds(b, screen_w, screen_h) if is_click else None
+            own_clickable = usable_b if usable_b is not None else clickable_ancestor
             if _node_matches(node.attrib) and own_clickable is not None:
                 return own_clickable
             next_anc = own_clickable

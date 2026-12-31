@@ -2,6 +2,26 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.3.4] - 2026-12-31
+
+### Added & Improved (P0–P2 Stability, Timeout Protection & Safe Unlock)
+- **Coordinate focus for `aap type --xy X,Y`**: Added `--xy X,Y` (matching `click --xy`, supporting `x,y` and `[x, y]`, validating via `click.BadParameter`) to tap coordinates, confirm focus with bounded `_wait_input_focused()` probing (preventing 300s `uiautomator2` RPC stalls), and continue into ASCII / Accessibility `set_text` / IME input without mistakenly falling back to field #0 on multi-EditText screens. Pure ASCII `--xy` typing degrades cleanly to ADB tap + `input text` if `connect_u2` fails.
+- **Default IME auto-restore (`--restore-ime/--keep-ime`)**: `aap type` now restores the original system IME by default whenever input falls back to `AdbKeyboard` / `FastInputIME`; pass `--keep-ime` for rapid consecutive Unicode typing. Fixed `aap batch` JSON step translation dropping `bool False` values (`{"restore_ime": false}` now emits `--keep-ime`).
+- **Cold start & restart for `aap open` (`--cold` / `--restart`)**: Added `--cold` (force-stop + 0.3s + launch) and `--restart` (force-stop + 0.8s + launch) for package and component targets (aligned with `iap open`), skipping `connect_u2` for component/deeplink targets and warning when used on deeplinks.
+- **Bounded `dump_hierarchy` timeout & uiautomator2-free `aap snap`**:
+  - Added `--dump-timeout` (default `6.0s`, configurable via `AAP_DUMP_TIMEOUT`, forwarded through `aap daemon`) to `tree`, `observe`, and `snap --som`. Uses direct bounded `_jsonrpc_call` on real `uiautomator2` devices (bypassing the 300s default timeout and timeout-triggered restart loop while preserving single-attempt recovery for non-timeout disconnects).
+  - On `HierarchyTimeoutError`, `tree`, `observe`, and `snap --som` invalidate the cached `u2` session, attach a lightweight `adb exec-out screencap -p` fallback screenshot, and emit `hierarchy_timeout` with `--xy` guidance.
+  - `aap snap` without `--som` now skips `connect_u2` and UI hierarchy reads completely, capturing directly via `adb exec-out screencap -p`.
+- **Compose lazy-list `scroll-to` stability & `aap prep --restore` fallbacks**:
+  - Added `--scale` (`0.1–0.95`, `0.75` recommended for long Compose `LazyColumn` lists) and `--duration-ms` to `aap scroll-to`; fixed a settle-loop bug where finding a target could fall through to end-of-list detection; switched stall detection to compare visible app node signatures (excluding `com.android.systemui`) across 2 consecutive swipes; added off-screen filtering and micro-scroll retry for clickable-ancestor fallbacks.
+  - `aap prep --restore` explicitly marks `restored_from_fallback(1.0)` when no snapshot exists and restores a non-ADB system IME if the device was left on `AdbKeyboard` after `/tmp` cleanup.
+- **Non-secure lockscreen handling & safe `aap unlock [--pin-env <ENV_VAR>]`**:
+  - Added `parse_keyguard_state` and `dismiss_non_secure_keyguard` (used by `aap doctor`, `aap prep`, `aap key unlock`/`wakeup`) to distinguish swipe lockscreens from PIN/password lockscreens.
+  - Added top-level `aap unlock [--pin-env <ENV_VAR>]`: skips idempotently if already unlocked, dismisses swipe lockscreens, rejects pattern locks immediately (`unsupported_credential_type`), reads PIN strictly from the named environment variable with a single attempt (no plaintext `--pin` flag, no credential echo), and bypasses `aap daemon` (including `batch` containing `unlock`) so credentials stay local.
+- **`daemon status --check` & `aap batch` summary / `--stop-on-opaque`**:
+  - `aap daemon status --check` exits `0` when running and `1` when stopped in both text and `--json` modes.
+  - `aap batch` summarizes deduplicated screenshot paths (`snapshots`) and total `elapsed_ms`, and adds `--stop-on-opaque` to abort remaining steps upon `[WARN] opaque_ui_surface` with an automatic fallback screenshot (`opaque_snapshot`).
+
 ## [0.3.3] - 2026-12-28
 
 ### Added & Improved (P0–P2 Multi-Agent Real-Device Optimizations)

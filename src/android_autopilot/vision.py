@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import inspect
+import io
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import uiautomator2 as u2
 from PIL import Image, ImageDraw, ImageFont
 
+if TYPE_CHECKING:
+    import uiautomator2 as u2
+
 from .actions import dump_ui_tree_detailed
+from .device import capture_screencap_adb
 from .diagnostics import is_solid_black_image
-from .ui_tree import UiElement
+from .ui_tree import HierarchyTimeoutError, UiElement
 
 PALETTE = [
     (239, 68, 68),   # red
@@ -78,9 +83,62 @@ def _annotate_som(
     return annotated
 
 
+def _call_dump_ui_tree_detailed(
+    serial: str,
+    d: Any,
+    *,
+    dump_timeout: Optional[float] = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Forward `dump_timeout` to `dump_ui_tree_detailed` when its signature accepts it."""
+    try:
+        sig = inspect.signature(dump_ui_tree_detailed)
+        params = sig.parameters
+        accepts_dump_timeout = "dump_timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_dump_timeout = True
+    if accepts_dump_timeout:
+        kwargs["dump_timeout"] = dump_timeout
+    return dump_ui_tree_detailed(serial, d, **kwargs)
+
+
+def _capture_pil_image(serial: str, d: Any) -> tuple[Image.Image, str]:
+    """Capture a PIL Image using lightweight ADB screencap (when `d is None`) or u2 with ADB fallback."""
+    if d is None:
+        raw_png = capture_screencap_adb(serial)
+        img = Image.open(io.BytesIO(raw_png))
+        img.load()
+        return img, "adb_screencap"
+
+    try:
+        img = d.screenshot()
+        if img is None:
+            raise RuntimeError("uiautomator2 screenshot returned None")
+        return img, "u2"
+    except Exception:
+        raw_png = capture_screencap_adb(serial)
+        img = Image.open(io.BytesIO(raw_png))
+        img.load()
+        return img, "adb_screencap"
+
+
+def _hierarchy_timeout_warning(timeout: float) -> dict[str, str]:
+    return {
+        "code": "hierarchy_timeout",
+        "message": (
+            f"UI hierarchy dump timed out after {timeout:.1f}s "
+            "(likely video/live/high-FPS surface). Attached raw screenshot; "
+            "use `aap click --xy X,Y` or `aap type --xy X,Y`."
+        ),
+        "hint": "Use `aap click --xy X,Y` or `aap type --xy X,Y` with coordinates from the attached screenshot.",
+    }
+
+
 def capture_snapshot(
     serial: str,
-    d: u2.Device,
+    d: Any = None,
     output_path: Optional[str] = None,
     max_width: int = 1080,
     quality: int = 80,
@@ -89,9 +147,10 @@ def capture_snapshot(
     include_disabled: bool = False,
     precomputed_elements: Optional[list[UiElement]] = None,
     precomputed_warnings: Optional[list[dict[str, str]]] = None,
+    dump_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    img = d.screenshot()
+    img, capture_backend = _capture_pil_image(serial, d)
     orig_w, orig_h = img.size
 
     if max_width > 0 and orig_w > max_width:
@@ -107,6 +166,10 @@ def capture_snapshot(
 
     elements: list[UiElement] = []
     warnings: list[dict[str, str]] = []
+    degraded = False
+    error_code: Optional[str] = None
+    som_elements_count = 0
+
     if is_solid_black_image(img):
         warnings.append(
             {
@@ -121,16 +184,36 @@ def capture_snapshot(
             if precomputed_warnings:
                 warnings.extend(precomputed_warnings)
         else:
-            tree_res = dump_ui_tree_detailed(
-                serial,
-                d,
-                interactive_only=False,
-                max_elements=150,
-                include_occluded=include_occluded,
+            dev_for_tree = d
+            if dev_for_tree is None:
+                from .device import connect_u2
+
+                _, dev_for_tree = connect_u2(serial)
+            try:
+                tree_res = _call_dump_ui_tree_detailed(
+                    serial,
+                    dev_for_tree,
+                    interactive_only=False,
+                    max_elements=150,
+                    include_occluded=include_occluded,
+                    dump_timeout=dump_timeout,
+                )
+                elements = tree_res["elements"]
+                warnings.extend(tree_res["warnings"])
+            except HierarchyTimeoutError as exc:
+                degraded = True
+                error_code = exc.code
+                elements = []
+                warnings.append(_hierarchy_timeout_warning(exc.timeout))
+
+        if not degraded:
+            som_elements_count = sum(
+                1
+                for e in elements
+                if (e.clickable or e.editable or e.checkable or e.long_clickable)
+                and (include_disabled or e.enabled)
             )
-            elements = tree_res["elements"]
-            warnings.extend(tree_res["warnings"])
-        img = _annotate_som(img, elements, scale_x=scale_x, scale_y=scale_y, include_disabled=include_disabled)
+            img = _annotate_som(img, elements, scale_x=scale_x, scale_y=scale_y, include_disabled=include_disabled)
 
     if output_path:
         dest = Path(output_path).expanduser().resolve()
@@ -138,7 +221,7 @@ def capture_snapshot(
     else:
         out_dir = Path(tempfile.gettempdir()) / "android-autopilot"
         out_dir.mkdir(parents=True, exist_ok=True)
-        suffix = "som.jpg" if som else "snap.jpg"
+        suffix = "som.jpg" if (som and not degraded) else "snap.jpg"
         dest = out_dir / f"{serial}-{int(time.time() * 1000)}-{suffix}"
 
     if dest.suffix.lower() == ".png":
@@ -146,22 +229,28 @@ def capture_snapshot(
     else:
         img.convert("RGB").save(dest, format="JPEG", quality=quality, optimize=True)
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "path": str(dest),
         "original_size": [orig_w, orig_h],
         "output_size": [new_w, new_h],
-        "som": som,
+        "som": som and not degraded,
+        "capture_backend": capture_backend,
         "elements_count": len(elements),
+        "som_elements": som_elements_count,
         "elements": elements,
         "warnings": warnings,
+        "degraded": degraded,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if error_code is not None:
+        result["error_code"] = error_code
+    return result
 
 
 def observe_screen(
     serial: str,
-    d: u2.Device,
+    d: "u2.Device",
     interactive_only: bool = True,
     max_elements: int = 150,
     output_path: Optional[str] = None,
@@ -173,6 +262,7 @@ def observe_screen(
     timeout_scale: float = 1.0,
     recheck_delay_ms: int = 400,
     sleep_fn: Callable[[float], None] = time.sleep,
+    dump_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     """Adaptive observation: returns lightweight semantic tree only when UI semantics are
     clean, and automatically attaches a downscaled JPEG/SoM screenshot when a semantic
@@ -181,16 +271,76 @@ def observe_screen(
     When an empty tree, empty hybrid/WebView container, or mid-transition screen is seen
     on the first dump, waits briefly (`recheck_delay_ms`) and re-dumps once before taking
     a fallback screenshot so newly entered WebViews don't waste a screenshot on a blank load.
+    If UI hierarchy dump times out (`HierarchyTimeoutError`), skips recheck and immediately
+    degrades to a lightweight raw screenshot via ADB screencap.
     """
     t0 = time.perf_counter()
-    tree_res = dump_ui_tree_detailed(
-        serial,
-        d,
-        interactive_only=interactive_only,
-        max_elements=max_elements,
-        timeout_scale=timeout_scale,
-        include_occluded=include_occluded,
-    )
+
+    def _degraded_timeout_response(exc: HierarchyTimeoutError, rechecked_flag: bool) -> dict[str, Any]:
+        try:
+            snap = capture_snapshot(
+                serial=serial,
+                d=None,
+                output_path=output_path,
+                max_width=max_width,
+                quality=quality,
+                som=False,
+                include_occluded=include_occluded,
+            )
+        except Exception:
+            if d is None:
+                raise
+            snap = capture_snapshot(
+                serial=serial,
+                d=d,
+                output_path=output_path,
+                max_width=max_width,
+                quality=quality,
+                som=False,
+                include_occluded=include_occluded,
+            )
+        degraded_warnings: list[dict[str, str]] = [_hierarchy_timeout_warning(exc.timeout)]
+        seen_codes = {w["code"] for w in degraded_warnings}
+        for w in snap.get("warnings", []):
+            if w.get("code") not in seen_codes:
+                degraded_warnings.append(w)
+                seen_codes.add(w.get("code"))
+        snap_info = {
+            "path": snap["path"],
+            "output_size": snap["output_size"],
+            "original_size": snap["original_size"],
+            "som": False,
+            "capture_backend": snap.get("capture_backend", "adb_screencap"),
+        }
+        return {
+            "ok": True,
+            "serial": serial,
+            "mode": "tree+snap",
+            "degraded": True,
+            "error_code": exc.code,
+            "rechecked": rechecked_flag,
+            "count": 0,
+            "elements": [],
+            "warnings": degraded_warnings,
+            "meta": {"offscreen_filtered": 0, "occluded_filtered": 0, "hierarchy_timeout": True},
+            "quality": {},
+            "snapshot": snap_info,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    try:
+        tree_res = _call_dump_ui_tree_detailed(
+            serial,
+            d,
+            interactive_only=interactive_only,
+            max_elements=max_elements,
+            timeout_scale=timeout_scale,
+            include_occluded=include_occluded,
+            dump_timeout=dump_timeout,
+        )
+    except HierarchyTimeoutError as exc:
+        return _degraded_timeout_response(exc, rechecked_flag=False)
+
     elements: list[UiElement] = tree_res["elements"]
     warnings: list[dict[str, str]] = list(tree_res["warnings"])
     warning_codes = {w.get("code") for w in warnings}
@@ -206,14 +356,18 @@ def observe_screen(
         )
     ):
         sleep_fn((recheck_delay_ms / 1000.0) * max(0.5, float(timeout_scale)))
-        tree_res = dump_ui_tree_detailed(
-            serial,
-            d,
-            interactive_only=interactive_only,
-            max_elements=max_elements,
-            timeout_scale=timeout_scale,
-            include_occluded=include_occluded,
-        )
+        try:
+            tree_res = _call_dump_ui_tree_detailed(
+                serial,
+                d,
+                interactive_only=interactive_only,
+                max_elements=max_elements,
+                timeout_scale=timeout_scale,
+                include_occluded=include_occluded,
+                dump_timeout=dump_timeout,
+            )
+        except HierarchyTimeoutError as exc:
+            return _degraded_timeout_response(exc, rechecked_flag=True)
         elements = tree_res["elements"]
         warnings = list(tree_res["warnings"])
         warning_codes = {w.get("code") for w in warnings}
@@ -233,6 +387,7 @@ def observe_screen(
             include_occluded=include_occluded,
             precomputed_elements=elements,
             precomputed_warnings=[],
+            dump_timeout=dump_timeout,
         )
         for w in snap.get("warnings", []):
             if w.get("code") not in warning_codes:
@@ -247,6 +402,7 @@ def observe_screen(
         "ok": True,
         "serial": serial,
         "mode": "tree+snap" if needs_visual else "tree",
+        "degraded": False,
         "rechecked": rechecked,
         "count": len(elements),
         "elements": elements,

@@ -195,6 +195,7 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
         "ANDROID_SERIAL",
         "AAP_SERIAL",
         "AAP_TIMEOUT_SCALE",
+        "AAP_DUMP_TIMEOUT",
         "AAP_SNAP_PRESET",
         "AAP_SNAP_MAX_WIDTH",
         "AAP_SNAP_QUALITY",
@@ -232,7 +233,10 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
         exit_code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:
         # Invalidate cached u2 connection on transient errors so next call reconnects cleanly
-        if any(k in str(exc).lower() for k in ("uiautomator", "rpc", "connection", "socket", "offline")):
+        if any(
+            k in str(exc).lower() or k in type(exc).__name__.lower()
+            for k in ("uiautomator", "rpc", "connection", "socket", "offline", "timeout", "hierarchytimeout")
+        ):
             invalidate_u2()
         err_buf.write(f"Error: {exc}\n")
         exit_code = 1

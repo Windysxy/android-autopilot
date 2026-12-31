@@ -164,7 +164,8 @@ def test_p0_2_prep_records_and_restores_original_device_settings(monkeypatch, tm
             device_settings[args[4]] = args[5]
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         if args[:4] == ["shell", "svc", "power", "stayon"]:
-            device_settings["stay_on_while_plugged_in"] = "2" if args[4] == "usb" else "0"
+            stay_map = {"true": "15", "usb": "2", "false": "0"}
+            device_settings["stay_on_while_plugged_in"] = stay_map.get(args[4], "0")
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
@@ -174,7 +175,8 @@ def test_p0_2_prep_records_and_restores_original_device_settings(monkeypatch, tm
     r1 = prepare_device("DEV1", None, disable_animations=True, stay_awake=True, restore=False)
     assert r1["ok"] is True
     assert device_settings["window_animation_scale"] == "0"
-    assert device_settings["stay_on_while_plugged_in"] == "2"
+    assert device_settings["stay_on_while_plugged_in"] == "15"
+    assert ["shell", "svc", "power", "stayon", "true"] in adb_history
 
     # Second prep MUST NOT overwrite snapshot with 0 / 2
     r2 = prepare_device("DEV1", None, disable_animations=True, stay_awake=True, restore=False)
@@ -215,7 +217,8 @@ def test_p0_2_prep_restore_fallback_without_snapshot_and_partial_merge(monkeypat
             device_settings[args[4]] = args[5]
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         if args[:4] == ["shell", "svc", "power", "stayon"]:
-            device_settings["stay_on_while_plugged_in"] = "2" if args[4] == "usb" else "0"
+            stay_map = {"true": "15", "usb": "2", "false": "0"}
+            device_settings["stay_on_while_plugged_in"] = stay_map.get(args[4], "0")
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 

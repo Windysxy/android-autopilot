@@ -73,6 +73,33 @@ def run_adb(
     )
 
 
+def capture_screencap_adb(serial: str, timeout: float = 10.0) -> bytes:
+    """Capture a raw PNG screenshot directly via `adb exec-out screencap -p` (zero uiautomator2)."""
+    cmd = [find_adb()]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(["exec-out", "screencap", "-p"])
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"adb exec-out screencap timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"adb exec-out screencap failed to execute: {exc}") from exc
+
+    if res.returncode != 0:
+        err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"adb exec-out screencap failed (exit {res.returncode}): {err or 'unknown error'}")
+    data = res.stdout or b""
+    if not data.startswith(b"\x89PNG"):
+        raise RuntimeError(f"adb exec-out screencap returned invalid PNG data ({len(data)} bytes)")
+    return data
+
+
 def list_devices(detailed: bool = True) -> list[DeviceSummary]:
     res = run_adb(["devices", "-l"], check=True)
     devices: list[DeviceSummary] = []
@@ -267,14 +294,39 @@ def get_recorded_ime(serial: str) -> Optional[str]:
     return None
 
 
-def restore_original_ime(serial: str) -> Optional[str]:
-    """Restore previously recorded default IME via `ime set`, returning the restored IME id or None."""
+def restore_original_ime(serial: str, fallback_to_system_ime: bool = False) -> Optional[str]:
+    """Restore previously recorded default IME via `ime set`, returning the restored IME id or None.
+
+    When no recorded IME exists and `fallback_to_system_ime=True`, checks whether the current
+    default IME is a test/ADB IME (`_ADB_IME_MARKERS`) and switches back to the first available
+    non-test system IME from `adb shell ime list -s`.
+    """
     orig = get_recorded_ime(serial)
-    if not orig:
+    if orig:
+        res = run_adb(["shell", "ime", "set", orig], serial=serial, check=False)
+        if res.returncode == 0:
+            return orig
         return None
-    res = run_adb(["shell", "ime", "set", orig], serial=serial, check=False)
-    if res.returncode == 0:
-        return orig
+
+    if not fallback_to_system_ime:
+        return None
+
+    cur_res = run_adb(["shell", "settings", "get", "secure", "default_input_method"], serial=serial, check=False)
+    current = (cur_res.stdout or "").strip()
+    if not current or current == "null" or not _is_test_ime(current):
+        return None
+
+    list_res = run_adb(["shell", "ime", "list", "-s"], serial=serial, check=False)
+    if list_res.returncode != 0:
+        return None
+    candidates = [ln.strip() for ln in (list_res.stdout or "").splitlines() if ln.strip()]
+    system_ime = next((ime for ime in candidates if not _is_test_ime(ime)), None)
+    if not system_ime:
+        return None
+
+    set_res = run_adb(["shell", "ime", "set", system_ime], serial=serial, check=False)
+    if set_res.returncode == 0:
+        return system_ime
     return None
 
 

@@ -11,6 +11,7 @@ import click
 
 from . import __version__
 from .actions import (
+    _SAFE_ASCII_TEXT_RE,
     dump_ui_tree_detailed,
     open_target,
     perform_click,
@@ -37,22 +38,22 @@ SNAP_PRESETS: dict[str, tuple[int, int]] = {
 AGENT_CHEAT_SHEET = """# Android Autopilot (aap) — Compact Agent Cheat Sheet
 Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
-  tree [-i] [--max N] [--settle|--settle-ms MS] [--include-occluded] [--include-offscreen]
-  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--force-snap]
+  tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
+  observe [-i|--all-nodes] [--preset fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
   state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
-  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [-o PATH]
+  snap [--som] [--preset fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
 Act:
   click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [-c] [--clickable] [--instance I] [--long]
-  type "TEXT" [--index N|--id ID|--label L] [--clear] [--enter] [--restore-ime]
+  type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--clear] [--enter] [--restore-ime|--keep-ime]
   swipe (up|down|left|right) [--id ID|--index N] | swipe --from X1,Y1 --to X2,Y2 [--duration-ms MS]
-  scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--container-id ID] [--click]
-  key (back|home|recent|enter|wakeup|sleep|del) | open (PKG | PKG/.Activity | scheme://...)
+  scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--scale R] [--duration-ms MS] [--click]
+  key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
 Wait & Batch:
   wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG) [--gone] [--settle|--settle-ms MS] [--timeout S]
-  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error]  (-f file or stdin lines/JSON; built-in `sleep <sec>`)
+  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
 Setup & Speed:
-  doctor | devices | prep [--restore] | daemon (start|status|stop)
-Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70"""
+  doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start|status [--check]|stop)
+Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_SNAP_PRESET=fast, AAP_SNAP_MAX_WIDTH=720, AAP_SNAP_QUALITY=70"""
 
 
 def _parse_optional_env_int(name: str) -> Optional[int]:
@@ -133,10 +134,16 @@ def _emit(data: Any, as_json: bool, text_fallback: Optional[str] = None) -> None
 def _parse_xy(raw: Optional[str], option_name: str = "--xy") -> Optional[tuple[int, int]]:
     if not raw:
         return None
-    parts = [p.strip() for p in raw.split(",")]
-    if len(parts) != 2:
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    parts = [p.strip() for p in cleaned.split(",")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
         raise click.BadParameter(f"{option_name} expects format `x,y`, e.g. `500,800`")
-    return (int(parts[0]), int(parts[1]))
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError as exc:
+        raise click.BadParameter(f"{option_name} expects integer coordinates `x,y`, got {raw!r}") from exc
 
 
 class ContextState:
@@ -237,7 +244,7 @@ def doctor(state: ContextState) -> None:
 
 @cli.command()
 @click.option("--no-animations/--keep-animations", default=True, help="Disable system animations for faster UI transitions.")
-@click.option("--stay-awake/--no-stay-awake", default=True, help="Keep screen awake while connected via USB.")
+@click.option("--stay-awake/--no-stay-awake", default=True, help="Keep screen awake while plugged in (AC/USB/wireless via stayon true).")
 @click.option("--restore", is_flag=True, help="Restore pre-prep animations & stay-on from saved snapshot (fallback: 1.0x / false) and original system IME.")
 @pass_state
 def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bool) -> None:
@@ -258,11 +265,25 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bo
         status = "OK" if res["ok"] else "FAILED"
         extra = ""
         if mode == "restore":
-            extra = " (from snapshot)" if res.get("restored_from_snapshot") else " (defaults)"
+            if res.get("restored_from_snapshot"):
+                extra = " (from snapshot)"
+            elif res.get("restored_from_fallback"):
+                fb = str(res.get("fallback_label") or "1.0")
+                extra = f" ({fb})" if fb.startswith("restored_from_fallback") else f" (restored_from_fallback({fb}))"
+            else:
+                extra = " (defaults)"
         lines = [f"Prep [{mode}] {status}{extra} ({res['elapsed_ms']} ms)"]
         for k, v in res.get("checks", {}).items():
             if isinstance(v, dict):
-                detail = "ok" if v.get("ok") else f"failed: {v.get('error', '')}"
+                if v.get("ok"):
+                    if v.get("dismissed"):
+                        detail = f"ok (dismissed via {v.get('method', 'auto')})"
+                    elif v.get("already_unlocked"):
+                        detail = "ok (already_unlocked)"
+                    else:
+                        detail = "ok"
+                else:
+                    detail = f"failed: {v.get('error') or v.get('reason') or ''}"
                 if v.get("elapsed_ms") is not None:
                     detail += f" ({v['elapsed_ms']} ms)"
                 lines.append(f"  {k}: {detail}")
@@ -275,6 +296,37 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bo
         sys.exit(1)
 
 
+@cli.command(name="unlock")
+@click.option(
+    "--pin-env",
+    default=None,
+    help="Environment variable name holding lockscreen PIN/password (never pass plaintext PIN on CLI).",
+)
+@pass_state
+def unlock_cmd(state: ContextState, pin_env: Optional[str]) -> None:
+    """Wake screen and safely unlock the device (reads optional PIN/password only from --pin-env)."""
+    from .setup_device import unlock_device
+
+    serial = resolve_serial(state.serial)
+    res = unlock_device(serial, pin_env=pin_env)
+    if state.as_json:
+        _emit(res, True)
+    else:
+        elapsed = f", {res['elapsed_ms']} ms" if res.get("elapsed_ms") is not None else ""
+        if res.get("ok"):
+            detail = "already_unlocked" if res.get("already_unlocked") else f"unlocked via {res.get('method', 'auto')}"
+            click.echo(f"Unlock OK ({detail}{elapsed})")
+        else:
+            reason = res.get("reason") or res.get("error") or "unknown"
+            lines = [f"Unlock FAILED ({reason}{elapsed})"]
+            detail_msg = res.get("hint") or res.get("message")
+            if detail_msg:
+                lines.append(f"  -> {detail_msg}")
+            click.echo("\n".join(lines))
+    if not res.get("ok"):
+        sys.exit(1)
+
+
 @cli.command()
 @click.option("--interactive-only", "-i", is_flag=True, help="Only show clickable/editable/scrollable/checkable elements.")
 @click.option("--max", "max_elements", default=150, show_default=True, help="Maximum elements to emit.")
@@ -283,6 +335,7 @@ def prep(state: ContextState, no_animations: bool, stay_awake: bool, restore: bo
 @click.option("--include-offscreen", is_flag=True, help="Include nodes whose bounds lie outside the screen viewport.")
 @click.option("--settle", is_flag=True, help="Wait for UI hierarchy to settle (250ms quiet window) before dumping.")
 @click.option("--settle-ms", type=int, default=0, help="Custom quiet settle window in milliseconds before dumping.")
+@click.option("--dump-timeout", type=float, default=None, help="Max seconds to wait for UI hierarchy dump (default: 6s or AAP_DUMP_TIMEOUT).")
 @pass_state
 def tree(
     state: ContextState,
@@ -293,22 +346,86 @@ def tree(
     include_offscreen: bool,
     settle: bool,
     settle_ms: int,
+    dump_timeout: Optional[float],
 ) -> None:
     """Dump pruned semantic UI tree and cache element indices for instant `click --index`."""
+    from .ui_tree import HierarchyTimeoutError
+
     t0 = time.perf_counter()
     serial, d = connect_u2(state.serial)
     eff_settle_ms = settle_ms if settle_ms > 0 else (250 if settle else 0)
-    res = dump_ui_tree_detailed(
-        serial,
-        d,
-        interactive_only=interactive_only,
-        max_elements=max_elements,
-        compressed=compressed,
-        timeout_scale=state.timeout_scale,
-        include_offscreen=include_offscreen,
-        include_occluded=include_occluded,
-        settle_ms=eff_settle_ms,
-    )
+    try:
+        res = dump_ui_tree_detailed(
+            serial,
+            d,
+            interactive_only=interactive_only,
+            max_elements=max_elements,
+            compressed=compressed,
+            timeout_scale=state.timeout_scale,
+            include_offscreen=include_offscreen,
+            include_occluded=include_occluded,
+            settle_ms=eff_settle_ms,
+            dump_timeout=dump_timeout,
+        )
+    except HierarchyTimeoutError as exc:
+        from .vision import capture_snapshot
+
+        fallback_snap: Optional[dict[str, Any]] = None
+        try:
+            try:
+                fb_w, fb_q = _resolve_snap_options(
+                    max_width=None,
+                    quality=None,
+                    preset=None,
+                    default_width=1080,
+                    default_quality=80,
+                )
+            except Exception:
+                fb_w, fb_q = 1080, 80
+            snap_res = capture_snapshot(serial, None, max_width=fb_w, quality=fb_q, som=False)
+            fallback_snap = {
+                "path": snap_res["path"],
+                "output_size": snap_res["output_size"],
+                "original_size": snap_res.get("original_size"),
+                "som": False,
+            }
+        except Exception:
+            fallback_snap = None
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        warn = {
+            "code": "hierarchy_timeout",
+            "message": str(exc),
+            "hint": (
+                "UI hierarchy dump timed out (common on live video/animation screens). "
+                "Inspect the fallback screenshot and use `aap click --xy X,Y` or `aap type \"...\" --xy X,Y`."
+            ),
+        }
+        if state.as_json:
+            _emit(
+                {
+                    "ok": False,
+                    "error_code": "hierarchy_timeout",
+                    "error": str(exc),
+                    "serial": serial,
+                    "count": 0,
+                    "elements": [],
+                    "warnings": [warn],
+                    "fallback_snapshot": fallback_snap,
+                    "elapsed_ms": elapsed_ms,
+                },
+                True,
+            )
+        else:
+            lines = [f"[ERROR] hierarchy_timeout: {exc} ({elapsed_ms} ms)"]
+            if fallback_snap:
+                lines.append(
+                    f"Fallback snapshot: {fallback_snap['path']} "
+                    f"({fallback_snap['output_size'][0]}x{fallback_snap['output_size'][1]})"
+                )
+            lines.append(f"Hint: {warn['hint']}")
+            click.echo("\n".join(lines))
+        sys.exit(1)
     elements = res["elements"]
     warnings = res["warnings"]
     meta = res["meta"]
@@ -408,9 +525,15 @@ cli.add_command(click_cmd, name="click")
 @click.option("--id", "resource_id", default=None, help="Optional resource-id to focus first.")
 @click.option("--text", "-t", default=None, help="Optional text selector to focus first.")
 @click.option("--label", "-l", default=None, help="Optional universal text/desc selector to focus first.")
+@click.option("--xy", default=None, help="Tap raw screen coordinates X,Y to focus before typing.")
 @click.option("--clear", is_flag=True, help="Clear existing text before typing.")
 @click.option("--enter", is_flag=True, help="Press Enter after typing.")
-@click.option("--restore-ime", is_flag=True, help="Immediately restore original system IME after Unicode input.")
+@click.option(
+    "--restore-ime/--keep-ime",
+    default=True,
+    show_default=True,
+    help="Restore original system IME after AdbKeyboard fallback (use --keep-ime for rapid consecutive Unicode typing).",
+)
 @click.option("--use-ime", is_flag=True, help="Force uiautomator2 IME input even for pure ASCII text.")
 @pass_state
 def type_cmd(
@@ -420,13 +543,29 @@ def type_cmd(
     resource_id: Optional[str],
     text: Optional[str],
     label: Optional[str],
+    xy: Optional[str],
     clear: bool,
     enter: bool,
     restore_ime: bool,
     use_ime: bool,
 ) -> None:
     """Type ASCII or Unicode/Chinese text (auto-records original IME; pure ASCII skips IME switching)."""
-    serial, d = connect_u2(state.serial)
+    parsed_xy = _parse_xy(xy, "--xy")
+    can_degrade_ascii_xy = (
+        parsed_xy is not None
+        and not clear
+        and not use_ime
+        and bool(content)
+        and bool(_SAFE_ASCII_TEXT_RE.match(content))
+    )
+    if can_degrade_ascii_xy:
+        try:
+            serial, d = connect_u2(state.serial)
+        except Exception:
+            serial = resolve_serial(state.serial)
+            d = None
+    else:
+        serial, d = connect_u2(state.serial)
     res = perform_type(
         serial,
         d,
@@ -435,6 +574,7 @@ def type_cmd(
         resource_id=resource_id,
         text=text,
         label=label,
+        xy=parsed_xy,
         clear=clear,
         enter=enter,
         restore_ime=restore_ime,
@@ -504,6 +644,8 @@ def swipe(
 @click.option("--exact", is_flag=True, help="Require exact match instead of substring.")
 @click.option("--direction", default="up", show_default=True, type=click.Choice(["up", "down", "left", "right"]))
 @click.option("--max-swipes", default=8, show_default=True)
+@click.option("--scale", type=float, default=0.6, show_default=True, help="Swipe distance ratio per scroll step (0.1-0.95; 0.75 recommended for long Compose lists).")
+@click.option("--duration-ms", type=int, default=None, help="Swipe duration in ms for smoother lazy-list scrolling.")
 @click.option("--click", "click_found", is_flag=True, help="Click immediately once found (clickable-first).")
 @click.option("--clickable", "clickable_only", is_flag=True, help="Only match clickable elements or clickable ancestors.")
 @click.option("--container-id", default=None, help="Restrict scroll swipes to container matching resource-id.")
@@ -518,12 +660,16 @@ def scroll_to_cmd(
     exact: bool,
     direction: str,
     max_swipes: int,
+    scale: float,
+    duration_ms: Optional[int],
     click_found: bool,
     clickable_only: bool,
     container_id: Optional[str],
     container_index: Optional[int],
 ) -> None:
     """Scroll (optionally inside a specific container) until a target element appears."""
+    if not (0.1 <= scale <= 0.95):
+        raise click.BadParameter(f"--scale must be between 0.1 and 0.95, got {scale}")
     serial, d = connect_u2(state.serial)
     res = scroll_to_element(
         d,
@@ -540,6 +686,8 @@ def scroll_to_cmd(
         container_index=container_index,
         serial=serial,
         timeout_scale=state.timeout_scale,
+        scale=scale,
+        duration_ms=duration_ms,
     )
     _emit(res, state.as_json, f"Found after {res['swipes']} swipes ({res['elapsed_ms']} ms)")
 
@@ -604,20 +752,56 @@ def wait(
 @click.argument("key_name")
 @pass_state
 def key(state: ContextState, key_name: str) -> None:
-    """Press a system key (back, home, recent, enter, volume_up, power, ...)."""
+    """Press a system key (back, home, recent, enter, wakeup, unlock, volume_up, power, ...)."""
     serial = resolve_serial(state.serial)
     res = press_key(serial, None, key_name)
-    _emit(res, state.as_json, f"Pressed {res['key']} ({res['elapsed_ms']} ms)")
+    if res["key"] == "unlock":
+        if res["ok"]:
+            detail = "already_unlocked" if res.get("already_unlocked") else f"dismissed via {res.get('method', 'auto')}"
+        else:
+            detail = f"failed: {res.get('reason', 'unknown')}"
+        msg = f"Pressed unlock ({detail}, {res['elapsed_ms']} ms)"
+    elif "keyguard" in res:
+        kg = res["keyguard"]
+        if kg.get("dismissed"):
+            kg_note = f"dismissed via {kg.get('method', 'auto')}"
+        elif kg.get("already_unlocked"):
+            kg_note = "already_unlocked"
+        else:
+            kg_note = kg.get("reason", "unknown")
+        msg = f"Pressed {res['key']} (keyguard={kg_note}, {res['elapsed_ms']} ms)"
+    else:
+        msg = f"Pressed {res['key']} ({res['elapsed_ms']} ms)"
+    _emit(res, state.as_json, msg)
+    if res["key"] == "unlock" and not res["ok"]:
+        sys.exit(1)
 
 
 @cli.command(name="open")
 @click.argument("target")
+@click.option("--cold", is_flag=True, default=False, help="Force-stop the app before launching for a clean cold start.")
+@click.option("--restart", is_flag=True, default=False, help="Force-stop the app, wait briefly, and relaunch.")
 @pass_state
-def open_cmd(state: ContextState, target: str) -> None:
+def open_cmd(state: ContextState, target: str, cold: bool, restart: bool) -> None:
     """Open an app package, component (`pkg/.Activity`), or deeplink URL (`scheme://...`)."""
-    serial, d = connect_u2(state.serial)
-    res = open_target(serial, d, target)
-    _emit(res, state.as_json, f"Opened {res['target']} via {res['mode']} ({res['elapsed_ms']} ms)")
+    if "://" in target or "/" in target:
+        serial = resolve_serial(state.serial)
+        d = None
+    else:
+        serial, d = connect_u2(state.serial)
+    res = open_target(serial, d, target, cold=cold, restart=restart)
+    if res.get("restarted"):
+        msg = f"Opened {res['target']} [{res['mode']}, restart] ({res['elapsed_ms']} ms)"
+    elif res.get("cold_launch"):
+        msg = f"Opened {res['target']} [{res['mode']}, cold] ({res['elapsed_ms']} ms)"
+    else:
+        msg = f"Opened {res['target']} via {res['mode']} ({res['elapsed_ms']} ms)"
+    if not state.as_json and res.get("warnings"):
+        warn_lines = [msg]
+        for warn in res["warnings"]:
+            warn_lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn.get('hint', '')}".rstrip(" ->"))
+        msg = "\n".join(warn_lines)
+    _emit(res, state.as_json, msg)
 
 
 @cli.command()
@@ -643,6 +827,7 @@ def open_cmd(state: ContextState, target: str) -> None:
 @click.option("--som", is_flag=True, help="Overlay Set-of-Mark numbered bounding boxes and print element legend.")
 @click.option("--include-occluded", is_flag=True, help="Include occluded lower-Fragment elements in SoM boxes.")
 @click.option("--include-disabled", is_flag=True, help="Include disabled (`enabled=false`) elements in SoM boxes.")
+@click.option("--dump-timeout", type=float, default=None, help="Max seconds to wait for UI hierarchy dump (default: 6s or AAP_DUMP_TIMEOUT).")
 @pass_state
 def snap(
     state: ContextState,
@@ -653,6 +838,7 @@ def snap(
     som: bool,
     include_occluded: bool,
     include_disabled: bool,
+    dump_timeout: Optional[float],
 ) -> None:
     """Capture a fast downscaled screenshot (optionally with Set-of-Mark #N boxes)."""
     from .vision import capture_snapshot
@@ -664,7 +850,11 @@ def snap(
         default_width=1080,
         default_quality=80,
     )
-    serial, d = connect_u2(state.serial)
+    if som:
+        serial, d = connect_u2(state.serial)
+    else:
+        serial = resolve_serial(state.serial)
+        d = None
     res = capture_snapshot(
         serial,
         d,
@@ -674,8 +864,9 @@ def snap(
         som=som,
         include_occluded=include_occluded,
         include_disabled=include_disabled,
+        dump_timeout=dump_timeout,
     )
-    elements = res.pop("elements")
+    elements = res.pop("elements", [])
     if state.as_json:
         res["elements"] = [asdict(e) for e in elements]
         _emit(res, True)
@@ -726,6 +917,7 @@ def snap(
     show_default=True,
     help="Delay before re-checking an empty/loading hybrid tree before taking a fallback screenshot (0 disables).",
 )
+@click.option("--dump-timeout", type=float, default=None, help="Max seconds to wait for UI hierarchy dump (default: 6s or AAP_DUMP_TIMEOUT).")
 @pass_state
 def observe(
     state: ContextState,
@@ -739,6 +931,7 @@ def observe(
     force_snap: bool,
     include_occluded: bool,
     recheck_ms: int,
+    dump_timeout: Optional[float],
 ) -> None:
     """Adaptive observation: returns lightweight tree when semantics are clear, auto-attaches JPEG/SoM on blind spots."""
     from .vision import observe_screen
@@ -764,18 +957,28 @@ def observe(
         include_occluded=include_occluded,
         timeout_scale=state.timeout_scale,
         recheck_delay_ms=recheck_ms,
+        dump_timeout=dump_timeout,
     )
-    elements = res.pop("elements")
+    elements = res.pop("elements", [])
     if state.as_json:
         res["elements"] = [asdict(e) for e in elements]
         _emit(res, True)
         return
 
     recheck_tag = " [rechecked]" if res.get("rechecked") else ""
-    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms){recheck_tag}"]
-    for warn in res["warnings"]:
-        lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn['hint']}")
-    if res["snapshot"]:
+    degraded_tag = " [degraded]" if res.get("degraded") else ""
+    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms){recheck_tag}{degraded_tag}"]
+    seen_warn_codes: set[str] = set()
+    for warn in res.get("warnings", []):
+        code = str(warn.get("code") or "")
+        seen_warn_codes.add(code)
+        hint = warn.get("hint") or ""
+        suffix = f" -> {hint}" if hint else ""
+        lines.append(f"[WARN] {code}: {warn.get('message', '')}{suffix}")
+    if (res.get("degraded") or res.get("error_code") == "hierarchy_timeout") and "hierarchy_timeout" not in seen_warn_codes:
+        err_detail = res.get("error") or "UI hierarchy dump timed out; fell back to screenshot."
+        lines.append(f"[WARN] hierarchy_timeout: {err_detail}")
+    if res.get("snapshot"):
         snap_info = res["snapshot"]
         lines.append(
             f"# Visual fallback attached: {snap_info['path']} "
@@ -873,6 +1076,7 @@ def install(state: ContextState, apk_path: str, launch: Optional[str]) -> None:
 @click.option("-c", "--commands", "commands_text", default=None, help="Inline semicolon/newline-separated commands or JSON array.")
 @click.option("-f", "--file", "file_path", default=None, help="Read steps from file path or '-' for stdin (lines or JSON array).")
 @click.option("--continue-on-error", is_flag=True, help="Keep running subsequent steps if a step fails.")
+@click.option("--stop-on-opaque", is_flag=True, default=False, help="Stop batch immediately and capture a screenshot if opaque_ui_surface is detected.")
 @pass_state
 def batch_cmd(
     state: ContextState,
@@ -880,6 +1084,7 @@ def batch_cmd(
     commands_text: Optional[str],
     file_path: Optional[str],
     continue_on_error: bool,
+    stop_on_opaque: bool,
 ) -> None:
     """Execute multiple aap steps in a single process reusing one uiautomator2 connection.
 
@@ -909,6 +1114,7 @@ def batch_cmd(
         timeout_scale=state.timeout_scale,
         continue_on_error=continue_on_error,
         step_json=state.as_json,
+        stop_on_opaque=stop_on_opaque,
     )
     if state.as_json:
         _emit(res, True)
@@ -928,6 +1134,17 @@ def batch_cmd(
                 top_str = format_top_app(r["top_app"])
                 if top_str:
                     lines.append(f"    Top app: {top_str}")
+        if res.get("stopped_on_opaque"):
+            lines.append(
+                f"# Stopped on {res.get('stopped_reason', 'opaque_ui_surface')} at step {res.get('stopped_at_step')} "
+                f"(skipped {res.get('skipped_steps', 0)} step(s))"
+            )
+            if res.get("opaque_snapshot"):
+                lines.append(f"# Opaque snapshot: {res['opaque_snapshot']}")
+        if res.get("snapshots"):
+            lines.append(f"# Snapshots ({len(res['snapshots'])}, total {res['elapsed_ms']} ms):")
+            for snap_path in res["snapshots"]:
+                lines.append(f"  - {snap_path}")
         click.echo("\n".join(lines))
     if not res["ok"]:
         sys.exit(1)
@@ -967,16 +1184,16 @@ def daemon_stop(state: ContextState) -> None:
 
 
 @daemon.command(name="status")
+@click.option("--check", is_flag=True, default=False, help="Exit with code 1 if the daemon is not running.")
 @pass_state
-def daemon_status_cmd(state: ContextState) -> None:
+def daemon_status_cmd(state: ContextState, check: bool) -> None:
     """Check whether the local background daemon is running."""
     from .daemon import daemon_status
 
     res = daemon_status()
     if state.as_json:
         _emit(res, True)
-        return
-    if res["running"]:
+    elif res["running"]:
         cached = ", ".join(res.get("cached_devices") or []) or "(none)"
         click.echo(
             f"Daemon RUNNING (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
@@ -984,6 +1201,8 @@ def daemon_status_cmd(state: ContextState) -> None:
         )
     else:
         click.echo(f"Daemon STOPPED (socket={res['socket']})")
+    if check and not res.get("running"):
+        sys.exit(1)
 
 
 def main() -> None:

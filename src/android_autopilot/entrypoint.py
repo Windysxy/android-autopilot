@@ -47,11 +47,16 @@ def _should_use_daemon(argv: list[str]) -> bool:
     if any(flag in argv for flag in ("-h", "--help", "-v", "--version", "--agent-help")):
         return False
     cmd = _first_command(argv)
-    if not cmd or cmd == "daemon":
+    if not cmd or cmd in ("daemon", "unlock"):
         return False
-    # Interactive stdin piping for `batch -` runs locally (already single-process)
-    if cmd == "batch" and ("-" in argv or not sys.stdin.isatty()):
-        return False
+    # Interactive stdin piping for `batch -` runs locally (already single-process).
+    # Also run `batch` locally whenever it invokes `unlock` / `--pin-env` so caller
+    # environment variables are read directly and never cross the daemon socket.
+    if cmd == "batch":
+        if "-" in argv or not sys.stdin.isatty():
+            return False
+        if any("unlock" in tok.lower() or "pin-env" in tok.lower() or "pin_env" in tok.lower() for tok in argv):
+            return False
     return os.path.exists(_socket_path())
 
 
@@ -64,6 +69,7 @@ def _try_daemon_exec(argv: list[str]) -> int | None:
             "ANDROID_SERIAL": os.environ.get("ANDROID_SERIAL"),
             "AAP_SERIAL": os.environ.get("AAP_SERIAL"),
             "AAP_TIMEOUT_SCALE": os.environ.get("AAP_TIMEOUT_SCALE"),
+            "AAP_DUMP_TIMEOUT": os.environ.get("AAP_DUMP_TIMEOUT"),
             "AAP_SNAP_PRESET": os.environ.get("AAP_SNAP_PRESET"),
             "AAP_SNAP_MAX_WIDTH": os.environ.get("AAP_SNAP_MAX_WIDTH"),
             "AAP_SNAP_QUALITY": os.environ.get("AAP_SNAP_QUALITY"),
