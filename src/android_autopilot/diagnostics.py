@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.metadata
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from .device import find_adb, list_devices, resolve_serial, run_adb
@@ -169,6 +172,110 @@ def parse_keyguard_state(output: str) -> dict[str, Any]:
         "credential_type": credential_type,
         "device_locked": device_locked,
         "keyguard_secure": keyguard_secure,
+    }
+
+
+def _parse_version_tuple(version_str: Optional[str]) -> Optional[tuple[int, ...]]:
+    if not version_str:
+        return None
+    nums = re.findall(r"\d+", version_str)
+    if not nums:
+        return None
+    return tuple(int(n) for n in nums[:3])
+
+
+def get_installed_u2_version() -> Optional[str]:
+    """Return installed `uiautomator2` distribution version string, or None if unavailable."""
+    try:
+        return importlib.metadata.version("uiautomator2")
+    except Exception:
+        return None
+
+
+def detect_u2_android17_push_issue(
+    sdk: int,
+    u2_version: Optional[str],
+    error_text: str,
+) -> Optional[dict[str, str]]:
+    """Detect Android 16/17 (API 36+) `u2.apk` push incompatibility in `uiautomator2>=3.17.0`."""
+    if sdk < 36:
+        return None
+    err = error_text or ""
+    err_low = err.lower()
+    ver_tuple = _parse_version_tuple(u2_version)
+    is_new_u2 = ver_tuple is not None and ver_tuple >= (3, 17, 0)
+    is_u2_push_err = (
+        "u2dir/u2.apk" in err_low
+        or "failed to push u2.apk" in err_low
+        or ("u2.apk" in err_low and "push" in err_low)
+    )
+    if not (is_u2_push_err or is_new_u2):
+        return None
+    ver_desc = f"uiautomator2 {u2_version}" if u2_version else "uiautomator2"
+    return {
+        "code": "u2_android17_incompatible",
+        "message": f"Failed to initialize {ver_desc} on Android API {sdk}: {err}",
+        "hint": (
+            'uiautomator2 >= 3.17.0 can fail pushing u2dir/u2.apk on Android 16/17 (API 36+). '
+            'Install a compatible release: `uv pip install "uiautomator2>=3.2.0,<3.17.0"` '
+            '(or `pip install "uiautomator2>=3.2.0,<3.17.0"`).'
+        ),
+    }
+
+
+def check_scrcpy_readiness() -> dict[str, Any]:
+    """Read-only host/bundled `scrcpy-server` availability and control readiness check."""
+    jar_path: Optional[str] = None
+    version: Optional[str] = None
+    caps: dict[str, bool] = {}
+
+    try:
+        from .stream import discover_scrcpy_server
+
+        jar_path, version, caps = discover_scrcpy_server()
+    except Exception:
+        jar_path, version, caps = None, None, {}
+
+    pkg_dir = Path(__file__).resolve().parent
+    if not jar_path:
+        for rel in (
+            pkg_dir / "assets" / "scrcpy-server",
+            pkg_dir / "bin" / "scrcpy-server",
+            pkg_dir / "scrcpy-server",
+        ):
+            if rel.is_file():
+                jar_path = str(rel)
+                break
+
+    if jar_path and os.path.isfile(jar_path):
+        env_jar = (os.environ.get("AAP_SCRCPY_SERVER_JAR") or "").strip()
+        try:
+            resolved_jar = Path(jar_path).resolve()
+            is_bundled = pkg_dir in resolved_jar.parents
+        except Exception:
+            is_bundled = False
+        if env_jar and os.path.abspath(env_jar) == os.path.abspath(jar_path):
+            source = "env"
+        elif is_bundled:
+            source = "bundled"
+        else:
+            source = "host"
+        return {
+            "ok": True,
+            "scrcpy_control_ready": True,
+            "jar_path": jar_path,
+            "version": version,
+            "source": source,
+            "capabilities": caps,
+        }
+
+    return {
+        "ok": False,
+        "scrcpy_control_ready": False,
+        "jar_path": None,
+        "version": None,
+        "source": None,
+        "capabilities": {},
     }
 
 
@@ -375,6 +482,7 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
         )
 
     # 5. uiautomator2 daemon & hierarchy check
+    u2_version = get_installed_u2_version()
     try:
         import uiautomator2 as u2
 
@@ -382,7 +490,12 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
         d = u2.connect(resolved)
         xml = d.dump_hierarchy(compressed=False)
         u2_ms = round((time.perf_counter() - t_u2) * 1000, 1)
-        checks["uiautomator2"] = {"ok": len(xml) > 0, "xml_bytes": len(xml), "elapsed_ms": u2_ms}
+        checks["uiautomator2"] = {
+            "ok": len(xml) > 0,
+            "version": u2_version,
+            "xml_bytes": len(xml),
+            "elapsed_ms": u2_ms,
+        }
         if not xml:
             errors.append(
                 {
@@ -392,14 +505,26 @@ def run_doctor(serial: Optional[str] = None) -> dict[str, Any]:
                 }
             )
     except Exception as exc:
-        checks["uiautomator2"] = {"ok": False, "error": str(exc)}
-        errors.append(
-            {
-                "code": "u2_connection_failed",
-                "message": f"Failed to initialize uiautomator2 on device: {exc}",
-                "hint": "Check if OEM security settings blocked ATX/uiautomator2 installation, or run `aap prep`.",
-            }
-        )
+        android17_diag = detect_u2_android17_push_issue(sdk_int, u2_version, str(exc))
+        checks["uiautomator2"] = {
+            "ok": False,
+            "version": u2_version,
+            "error": str(exc),
+            **({"android17_compat_issue": True} if android17_diag else {}),
+        }
+        if android17_diag:
+            errors.append(android17_diag)
+        else:
+            errors.append(
+                {
+                    "code": "u2_connection_failed",
+                    "message": f"Failed to initialize uiautomator2 on device: {exc}",
+                    "hint": "Check if OEM security settings blocked ATX/uiautomator2 installation, or run `aap prep`.",
+                }
+            )
+
+    # 6. Read-only scrcpy-server & control readiness check
+    checks["scrcpy"] = check_scrcpy_readiness()
 
     return {
         "ok": len(errors) == 0,

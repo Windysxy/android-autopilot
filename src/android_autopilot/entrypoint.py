@@ -9,17 +9,72 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
 
+_SESSION_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9_-]")
+_GLOBAL_VALUE_FLAGS = frozenset({"-s", "--serial", "--timeout-scale", "-S", "--session", "-d", "--display"})
 
-def _socket_path() -> str:
+
+def normalize_session_name(raw: str | None) -> str:
+    """Normalize a session name: strip whitespace, keep `[A-Za-z0-9_-]`, cap at 32 chars."""
+    if not raw:
+        return ""
+    cleaned = _SESSION_DISALLOWED_RE.sub("", raw.strip())
+    return cleaned[:32]
+
+
+def extract_session_from_argv(argv: list[str]) -> str:
+    """Extract global `-S` / `--session` before the subcommand, falling back to `AAP_SESSION`."""
+    found_in_argv = False
+    raw_session = ""
+    skip_next = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if skip_next:
+            skip_next = False
+            i += 1
+            continue
+        if tok in ("-S", "--session"):
+            found_in_argv = True
+            raw_session = argv[i + 1] if i + 1 < n else ""
+            i += 2
+            continue
+        if tok.startswith("--session="):
+            found_in_argv = True
+            raw_session = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok in _GLOBAL_VALUE_FLAGS:
+            skip_next = True
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if found_in_argv:
+        return normalize_session_name(raw_session)
+    return normalize_session_name(os.environ.get("AAP_SESSION", ""))
+
+
+def _daemon_socket_path(session: str = "") -> str:
     env_path = os.environ.get("AAP_DAEMON_SOCKET")
     if env_path:
         return env_path
     uid = os.getuid() if hasattr(os, "getuid") else 0
+    norm = normalize_session_name(session)
+    if norm:
+        return os.path.join(tempfile.gettempdir(), f"android-autopilot-daemon-{uid}-{norm}.sock")
     return os.path.join(tempfile.gettempdir(), f"android-autopilot-daemon-{uid}.sock")
+
+
+def _socket_path(session: str = "") -> str:
+    return _daemon_socket_path(session)
 
 
 def _first_command(argv: list[str]) -> str:
@@ -28,7 +83,7 @@ def _first_command(argv: list[str]) -> str:
         if skip_next:
             skip_next = False
             continue
-        if tok in ("-s", "--serial", "--timeout-scale"):
+        if tok in _GLOBAL_VALUE_FLAGS:
             skip_next = True
             continue
         if tok.startswith("-"):
@@ -57,28 +112,36 @@ def _should_use_daemon(argv: list[str]) -> bool:
             return False
         if any("unlock" in tok.lower() or "pin-env" in tok.lower() or "pin_env" in tok.lower() for tok in argv):
             return False
-    return os.path.exists(_socket_path())
+    session = extract_session_from_argv(argv)
+    return os.path.exists(_daemon_socket_path(session))
 
 
 _EXCLUDED_DAEMON_ENV = frozenset({"AAP_DAEMON_SOCKET", "AAP_NO_DAEMON"})
 
 
-def _collect_forwarded_env() -> dict[str, str]:
+def _collect_forwarded_env(session: str | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
     if "ANDROID_SERIAL" in os.environ:
         env["ANDROID_SERIAL"] = os.environ["ANDROID_SERIAL"]
     for k, v in os.environ.items():
         if k.startswith("AAP_") and k not in _EXCLUDED_DAEMON_ENV:
             env[k] = v
+    if session is not None:
+        norm = normalize_session_name(session)
+        if norm:
+            env["AAP_SESSION"] = norm
+        else:
+            env.pop("AAP_SESSION", None)
     return env
 
 
 def _try_daemon_exec(argv: list[str]) -> int | None:
-    path = _socket_path()
+    session = extract_session_from_argv(argv)
+    path = _daemon_socket_path(session)
     payload = {
         "action": "exec",
         "argv": argv,
-        "env": _collect_forwarded_env(),
+        "env": _collect_forwarded_env(session=session),
         "cwd": os.getcwd(),
     }
     try:

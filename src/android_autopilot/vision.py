@@ -230,6 +230,20 @@ def _capture_pil_image(serial: str, d: Any) -> tuple[Image.Image, str]:
         return img, "adb_screencap"
 
 
+def _sync_screen_size_orientation(
+    img_size: tuple[int, int],
+    screen_size: Optional[tuple[int, int]],
+) -> tuple[int, int]:
+    """Keep physical `screen_size` orientation aligned with the live frame's aspect ratio."""
+    iw, ih = img_size
+    if not screen_size or screen_size[0] <= 0 or screen_size[1] <= 0:
+        return (iw, ih)
+    sw, sh = int(screen_size[0]), int(screen_size[1])
+    if iw != ih and sw != sh and (iw > ih) != (sw > sh):
+        return (sh, sw)
+    return (sw, sh)
+
+
 def capture_fresh_frame(
     serial: str,
     d: Any = None,
@@ -239,12 +253,20 @@ def capture_fresh_frame(
 ) -> tuple[Image.Image, str, Optional[tuple[int, int]], Optional[str], Optional[str], Optional[FrameData]]:
     """Capture a fresh frame, preferring active daemon `FrameSlot` over ADB/u2 screencap."""
     if prefer_stream and serial:
-        slot = get_stream_manager().get_slot(serial)
+        sm = get_stream_manager()
+        slot = sm.get_slot(serial)
         if slot is not None:
-            frame = slot.get_latest(max_age_ms=max_age_ms)
+            frame = slot.get_latest(max_age_ms=max_age_ms, allow_stale_if_alive=True)
+            if frame is None:
+                worker = sm.get_worker(serial) if hasattr(sm, "get_worker") else None
+                if worker is not None and getattr(worker, "frames_received", None) == 0:
+                    frame = slot.wait_next(0, timeout_s=0.45)
             if frame is not None:
                 img = frame.to_pil()
-                screen_size = frame.screen_size or get_cached_window_size(serial, d) or img.size
+                raw_screen = frame.screen_size or get_cached_window_size(serial, d) or img.size
+                screen_size = _sync_screen_size_orientation(img.size, raw_screen)
+                if frame.screen_size != screen_size:
+                    frame.screen_size = screen_size
                 return img, "stream_slot", screen_size, frame.frame_id, frame.fg_pkg, frame
 
     img, backend = _capture_pil_image(serial, d)
@@ -482,7 +504,7 @@ def wait_until_stable(
     deadline = t0 + max(0.05, float(max_ms) / 1000.0)
 
     slot = get_stream_manager().get_slot(serial) if serial else None
-    use_stream = slot is not None and slot.get_latest(max_age_ms=1500.0) is not None
+    use_stream = slot is not None and slot.get_latest(max_age_ms=1500.0, allow_stale_if_alive=True) is not None
     source = "stream_slot" if use_stream else ("u2" if d is not None else "adb_screencap")
 
     prev_fp: Optional[bytes] = None
@@ -499,20 +521,29 @@ def wait_until_stable(
         frame_obj: Optional[FrameData] = None
         if use_stream and slot is not None:
             if frames_checked == 0:
-                frame_obj = slot.get_latest(max_age_ms=1500.0)
+                frame_obj = slot.get_latest(max_age_ms=1500.0, allow_stale_if_alive=True)
             else:
                 rem = max(0.01, deadline - clock_fn())
                 frame_obj = slot.wait_next(last_seq, min(rem, 0.35))
             if frame_obj is None:
+                if frames_checked >= 1 and slot.stream_alive:
+                    # Live stream produced zero new frames during the settle window -> screen is static (MAD=0.0)
+                    last_mad = 0.0
+                    stable = True
+                    source = "stream_slot"
+                    break
                 if clock_fn() >= deadline:
                     break
-                # Stream temporarily stalled; fall back to screencap polling
+                # Stream actually stopped/died; fall back to screencap polling
                 use_stream = False
                 source = "u2" if d is not None else "adb_screencap"
                 continue
             last_seq = frame_obj.seq
             img = frame_obj.to_pil()
-            screen_size = frame_obj.screen_size or get_cached_window_size(serial, d) or img.size
+            raw_screen = frame_obj.screen_size or get_cached_window_size(serial, d) or img.size
+            screen_size = _sync_screen_size_orientation(img.size, raw_screen)
+            if frame_obj.screen_size != screen_size:
+                frame_obj.screen_size = screen_size
             frame_id = frame_obj.frame_id
         else:
             img, backend = _capture_pil_image(serial, d)

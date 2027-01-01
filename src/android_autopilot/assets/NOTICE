@@ -1,0 +1,17 @@
+NOTICE — Third-Party Software Attribution
+
+This package bundles an unmodified upstream binary of scrcpy-server v5.0.1:
+
+  Component : scrcpy-server (v5.0.1)
+  File      : src/android_autopilot/assets/scrcpy-server-5.0.1.jar
+  Project   : Genymobile / scrcpy
+  Homepage  : https://github.com/Genymobile/scrcpy
+  Copyright : Copyright (C) 2018 Genymobile
+              Copyright (C) 2018-2025 Romain Vimont
+  License   : Apache License, Version 2.0
+              (full text included in src/android_autopilot/assets/LICENSE-APACHE-2.0)
+
+The bundled scrcpy-server-5.0.1.jar binary is distributed unmodified under the
+terms of the Apache License, Version 2.0. You may obtain a copy of the License
+at http://www.apache.org/licenses/LICENSE-2.0 or in LICENSE-APACHE-2.0 within
+this directory.

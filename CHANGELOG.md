@@ -2,6 +2,19 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.5.0] - 2027-01-02
+
+### Added & Improved
+- **内置 `scrcpy-server` 5.0.1 与高速双向控制通道**：仓库直接内置 `scrcpy-server-5.0.1.jar`（附带 `LICENSE-APACHE-2.0` 与 `NOTICE` 声明，支持 `AAP_SCRCPY_SERVER_JAR` 环境变量覆盖），无需宿主机单独安装 `scrcpy` 即可开启视频流与控制通道。`aap daemon start --stream` 启用双通道模式后，点击（`click`、`scroll-to --click`）和滑动（`swipe`）会优先通过常驻二进制控制连接下发（跳过每次拉起 `adb shell input` 的进程开销），连接断开或不可用时自动退回原有 `adb shell input`。横竖屏旋转时自动同步更新视频映射尺寸，手势异常中断或连接关闭时自动发送 `ACTION_CANCEL` 避免触控卡死。`aap daemon status` 和 `aap doctor` 同步展示 `control_ready` 状态。
+- **四级递进文本输入（`aap type`）**：在原有「纯 ASCII 快速输入 → 无障碍 `ACTION_SET_TEXT` → `AdbKeyboard`」之间新增第 3 级 `scrcpy` 剪贴板粘贴通道（`scrcpy_clipboard_paste`）。纯 ASCII 优先走 `scrcpy` 直接注入（毫秒级，无需换输入法）；遇到 Compose、WebView 或 `--xy` 坐标聚焦导致无障碍 `set_text` 失效时，自动走 `scrcpy` 设置剪贴板并触发粘贴（等待设备回传 `ACK_CLIPBOARD` 确认，300ms 后自动还原原剪贴板内容，支持 `--clear` 先 `Ctrl+A + DEL` 清空），大幅减少对 `AdbKeyboard.apk` 的依赖。
+- **会话隔离（`-S / --session` 与 `AAP_SESSION`）**：新增全局 `-S <名称>` / `--session <名称>` 参数（支持环境变量 `AAP_SESSION`，自动规范化为 32 位以内字母数字/`_`/`-`）。默认不传时路径完全不变；指定会话名后，`daemon` 套接字、PID 文件、UI 控件树缓存和录屏状态文件全部按会话隔离，方便多个 Agent 或自动化脚本并行调试互不干扰。
+- **录屏离线操作标注（`aap record start --annotate`）**：新增 `annotator.py` 与 `--annotate` 参数。录屏期间自动记录每次 `click`（含被防误点守卫拦截的 `guard_roi_changed` / `guard_fg_app_changed` 事件）、`swipe`、`type` 的坐标、控件框和关注区域；调用 `aap record stop` 时，先快速封存原始 MP4 和时序异常报告，**释放 `daemon` 执行锁后再在后台线程通过 Pillow + ffmpeg 将点击波纹、目标红/蓝框、防误点 ROI 框和闪屏/黑屏徽章离线烧录进视频**，不阻塞同进程里的其他并发命令。
+- **静止画面直接判定停稳（`FrameSlot.stream_alive`）**：修复 `--wait-stable` 在视频流存活但画面完全静止（`scrcpy` 不再输出重复 H.264 帧）时误触发 `adb screencap` 回退的问题；现确认 `stream_alive=True` 且等待窗口内无新帧时，直接判定画面静止（`stable=True, final_mad=0.0, source="stream_slot"`）立即返回。
+- **结构化多路兜底步骤（`aap batch` `fallbacks`）**：JSON 批量步骤新增 `fallbacks` 字段，主步骤失败后按顺序自动尝试备选选择器或坐标步骤，成功后在结果中标记 `fallback_used` 与实际执行的命令。
+- **多屏隔离与 Android 17 兼容加固**：
+  - `ui_tree.py` 支持按 `display_id` 过滤多屏 XML；`inspect.py` 修复 Android 17 中 `Display #11` 排在 `Display #0` 前面导致前台应用识别串屏的问题，并严格按目标屏幕读取分辨率；`device.py` 将屏幕尺寸和前台应用缓存改为 `(serial, display_id)` 维度隔离。
+  - `pyproject.toml` 约束 `uiautomator2>=3.2.0,<3.17.0`；`aap doctor` 新增 Android 16/17（API 36+）上 `uiautomator2 >= 3.17.0` 推送 `u2dir/u2.apk` 失败的专项诊断提示与降级命令。
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

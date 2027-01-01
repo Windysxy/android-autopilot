@@ -23,11 +23,15 @@ from typing import Any, Callable, Optional
 from PIL import Image
 
 from .device import find_adb, get_cached_window_size, run_adb
+from .device_lock import device_clipboard_lock
 from .visual_ops import TemporalAnalyzer, analyze_video_file, frame_fingerprint
 
 _JPEG_SOI = b"\xff\xd8"
 _JPEG_EOI = b"\xff\xd9"
 _REMOTE_SCRCPY_JAR = "/data/local/tmp/scrcpy-server.jar"
+_BUNDLED_SCRCPY_VERSION = "5.0.1"
+_BUNDLED_SCRCPY_JAR = Path(__file__).resolve().parent / "assets" / f"scrcpy-server-{_BUNDLED_SCRCPY_VERSION}.jar"
+_SCRCPY_CODEC_H264 = 0x68323634  # b"h264"
 _BACKOFF_STEPS = (0.2, 0.5, 1.0, 2.0)
 
 
@@ -35,9 +39,88 @@ def _safe_serial(serial: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", (serial or "default").strip() or "default")
 
 
+def _safe_session(session: Optional[str]) -> str:
+    raw = (session or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+
+
 def generate_scid() -> str:
     """Return an 8-hex-digit strictly non-negative 31-bit scrcpy scid (`0x00000000..0x7fffffff`)."""
-    return f"{secrets.randbits(31):08x}"
+    return f"{secrets.randbits(31) & 0x7FFFFFFF:08x}"
+
+
+def normalize_scid(scid: str | int) -> str:
+    """Ensure `scid` stays strictly within Java signed 32-bit int ceiling (`<= 0x7fffffff`)."""
+    val = int(scid, 16) if isinstance(scid, str) else int(scid)
+    return f"{val & 0x7FFFFFFF:08x}"
+
+
+def _parse_major_version(version: Optional[str]) -> int:
+    m = re.match(r"^\s*(\d+)", str(version or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """Read exactly `n` bytes from `sock`, raising `EOFError` if closed prematurely."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"Socket closed after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def parse_scrcpy_codec_meta_bytes(data: bytes, major_version: int = 5) -> tuple[int, int, int, int, int]:
+    """Parse scrcpy codec meta header from `data`.
+
+    Supports both:
+    - scrcpy 5.x 16-byte header: `(codec_id, flags, video_w, video_h)` (`>IIII`)
+    - legacy 3.x 12-byte header: `(codec_id, video_w, video_h)` (`>III`)
+
+    Returns `(codec_id, flags, video_w, video_h, consumed_bytes)`.
+    """
+    if len(data) < 12:
+        raise ValueError(f"Codec meta header too short ({len(data)} bytes)")
+    codec_id, f1, f2 = struct.unpack(">III", data[:12])
+    if codec_id != _SCRCPY_CODEC_H264:
+        raise ValueError(f"Unexpected scrcpy codec_id: 0x{codec_id:08x} (expected 0x{_SCRCPY_CODEC_H264:08x})")
+
+    use_16 = major_version >= 5 or not (16 <= f1 <= 8192 and 16 <= f2 <= 8192)
+    if use_16:
+        if len(data) < 16:
+            raise ValueError(f"scrcpy 5.x codec meta header requires 16 bytes, got {len(data)}")
+        flags = f1
+        video_w = f2
+        video_h = struct.unpack(">I", data[12:16])[0]
+        consumed = 16
+    else:
+        flags = 0
+        video_w = f1
+        video_h = f2
+        consumed = 12
+
+    if not (16 <= video_w <= 8192 and 16 <= video_h <= 8192):
+        raise ValueError(f"Invalid scrcpy video dimensions: {video_w}x{video_h}")
+    return (codec_id, flags, video_w, video_h, consumed)
+
+
+def _read_scrcpy_codec_meta(sock: socket.socket, major_version: int = 5) -> tuple[int, int, int, int]:
+    """Read and validate the scrcpy 5.x (16B) or legacy 3.x (12B) codec meta header from `sock`."""
+    hdr12 = _recv_exact(sock, 12)
+    codec_id, f1, f2 = struct.unpack(">III", hdr12)
+    if codec_id != _SCRCPY_CODEC_H264:
+        raise RuntimeError(f"Unexpected scrcpy codec_id: 0x{codec_id:08x} (expected h264)")
+
+    if major_version >= 5 or not (16 <= f1 <= 8192 and 16 <= f2 <= 8192):
+        extra = _recv_exact(sock, 4)
+        _, flags, video_w, video_h, _ = parse_scrcpy_codec_meta_bytes(hdr12 + extra, major_version=major_version)
+        return (codec_id, flags, video_w, video_h)
+
+    _, flags, video_w, video_h, _ = parse_scrcpy_codec_meta_bytes(hdr12, major_version=major_version)
+    return (codec_id, flags, video_w, video_h)
 
 
 def _parse_jpeg_size(data: bytes) -> tuple[int, int]:
@@ -144,9 +227,20 @@ class FrameSlot:
         self._cond = threading.Condition(self._lock)
         self._latest: Optional[FrameData] = None
         self._seq: int = 0
+        self._stream_alive: bool = False
         self._max_recent = max(1, int(max_recent))
         self._recent: collections.OrderedDict[str, FrameData] = collections.OrderedDict()
         self._sinks: list[Callable[[FrameData], None]] = []
+
+    @property
+    def stream_alive(self) -> bool:
+        with self._lock:
+            return self._stream_alive
+
+    def set_stream_alive(self, alive: bool) -> None:
+        with self._cond:
+            self._stream_alive = bool(alive)
+            self._cond.notify_all()
 
     def put(
         self,
@@ -198,11 +292,13 @@ class FrameSlot:
                 pass
         return frame
 
-    def get_latest(self, max_age_ms: float = 1500.0) -> Optional[FrameData]:
+    def get_latest(self, max_age_ms: float = 1500.0, allow_stale_if_alive: bool = False) -> Optional[FrameData]:
         with self._lock:
             frame = self._latest
             if frame is None:
                 return None
+            if allow_stale_if_alive and self._stream_alive:
+                return frame
             if max_age_ms > 0:
                 age_ms = (time.time() - frame.timestamp) * 1000.0
                 if age_ms > max_age_ms:
@@ -242,6 +338,7 @@ class FrameSlot:
             return {
                 "seq": self._seq,
                 "has_frame": latest is not None,
+                "stream_alive": self._stream_alive,
                 "recent_count": len(self._recent),
                 "sinks_count": len(self._sinks),
                 "latest_frame_id": latest.frame_id if latest is not None else None,
@@ -302,14 +399,31 @@ def _find_free_port() -> int:
 
 
 def discover_scrcpy_server() -> tuple[Optional[str], Optional[str], dict[str, bool]]:
-    """Locate `scrcpy-server` jar, detect scrcpy version, and inspect supported server options."""
+    """Locate `scrcpy-server` jar, detect scrcpy version, and inspect supported server options.
+
+    Discovery priority:
+    1. `AAP_SCRCPY_SERVER_JAR` environment variable override.
+    2. Bundled `assets/scrcpy-server-5.0.1.jar` shipped inside the package.
+    3. Host `scrcpy` installation (`PATH`, Homebrew, `/usr/local`, `/usr`).
+    """
     jar_path: Optional[str] = None
+    version: Optional[str] = None
+    source_is_host = False
+
     env_jar = (os.environ.get("AAP_SCRCPY_SERVER_JAR") or "").strip()
     if env_jar and os.path.isfile(env_jar):
         jar_path = env_jar
+        m_env = re.search(r"scrcpy-server-([0-9]+(?:\.[0-9]+)+)", os.path.basename(env_jar))
+        if m_env:
+            version = m_env.group(1)
+
+    if jar_path is None and _BUNDLED_SCRCPY_JAR.is_file():
+        jar_path = str(_BUNDLED_SCRCPY_JAR)
+        version = _BUNDLED_SCRCPY_VERSION
 
     scrcpy_bin = shutil.which("scrcpy")
     if jar_path is None:
+        source_is_host = True
         candidates: list[Path] = []
         if scrcpy_bin:
             resolved_bin = Path(scrcpy_bin).resolve()
@@ -327,8 +441,7 @@ def discover_scrcpy_server() -> tuple[Optional[str], Optional[str], dict[str, bo
                 jar_path = str(cand)
                 break
 
-    version: Optional[str] = None
-    if scrcpy_bin:
+    if not version and source_is_host and scrcpy_bin:
         try:
             res = subprocess.run([scrcpy_bin, "--version"], capture_output=True, text=True, timeout=3.0, check=False)
             first = (res.stdout or "").splitlines()[0].strip() if res.stdout else ""
@@ -338,7 +451,7 @@ def discover_scrcpy_server() -> tuple[Optional[str], Optional[str], dict[str, bo
         except Exception:
             pass
 
-    caps = {"raw_stream": True, "send_codec_meta": False, "send_dummy_byte": True}
+    caps = {"raw_stream": True, "send_codec_meta": False, "send_dummy_byte": True, "control": True}
     if jar_path:
         try:
             with zipfile.ZipFile(jar_path, "r") as zf:
@@ -346,15 +459,480 @@ def discover_scrcpy_server() -> tuple[Optional[str], Optional[str], dict[str, bo
             caps["raw_stream"] = b"raw_stream" in dex
             caps["send_codec_meta"] = b"send_codec_meta" in dex
             caps["send_dummy_byte"] = b"send_dummy_byte" in dex
+            caps["control"] = b"control" in dex
             if not version:
-                # Best-effort version extraction from jar path (e.g. Cellar/scrcpy/5.0.1/...)
-                m_path = re.search(r"/scrcpy/([0-9]+(?:\.[0-9]+)+)/", str(Path(jar_path).resolve()))
+                resolved_str = str(Path(jar_path).resolve())
+                m_path = re.search(r"/scrcpy/([0-9]+(?:\.[0-9]+)+)/", resolved_str)
+                if not m_path:
+                    m_path = re.search(r"scrcpy-server-([0-9]+(?:\.[0-9]+)+)", resolved_str)
                 if m_path:
                     version = m_path.group(1)
         except Exception:
             pass
 
+    if not version and scrcpy_bin:
+        try:
+            res = subprocess.run([scrcpy_bin, "--version"], capture_output=True, text=True, timeout=3.0, check=False)
+            first = (res.stdout or "").splitlines()[0].strip() if res.stdout else ""
+            m = re.search(r"scrcpy\s+([0-9]+(?:\.[0-9]+)+)", first)
+            if m:
+                version = m.group(1)
+        except Exception:
+            pass
+
     return jar_path, (version or "3.0"), caps
+
+
+class ScrcpyController:
+    """Thread-safe binary control socket client for `scrcpy-server` (v5.0.1 dual-socket mode)."""
+
+    MAX_TEXT_BYTES = 256 * 1024
+
+    TYPE_INJECT_KEYCODE = 0
+    TYPE_INJECT_TEXT = 1
+    TYPE_INJECT_TOUCH_EVENT = 2
+    TYPE_SET_CLIPBOARD = 9
+
+    ACTION_DOWN = 0
+    ACTION_UP = 1
+    ACTION_MOVE = 2
+    ACTION_CANCEL = 3
+
+    DEVICE_MSG_TYPE_CLIPBOARD = 0
+    DEVICE_MSG_TYPE_ACK_CLIPBOARD = 1
+    DEVICE_MSG_TYPE_UHID_OUTPUT = 2
+
+    def __init__(self, serial: str, control_sock: socket.socket, video_size: tuple[int, int]) -> None:
+        self.serial = serial
+        self._sock = control_sock
+        try:
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+        self._send_lock = threading.Lock()
+        self._gesture_lock = threading.Lock()
+        self._size_lock = threading.Lock()
+        self._ack_lock = threading.Lock()
+        self._timer_lock = threading.Lock()
+
+        self._video_size: tuple[int, int] = (max(1, int(video_size[0])), max(1, int(video_size[1])))
+        self._active_pointers: dict[int, tuple[int, int, int, int]] = {}
+        self._clip_seq: int = 0
+        self._ack_events: dict[int, threading.Event] = {}
+        self._acked_seqs: set[int] = set()
+        self._last_device_clipboard: Optional[str] = None
+        self._restore_timers: list[threading.Timer] = []
+        self._closed = False
+
+        self._reader_thread = threading.Thread(
+            target=self._ack_reader_loop,
+            name=f"aap-scrcpy-ctrl-{_safe_serial(serial)}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+    @property
+    def is_alive(self) -> bool:
+        return not self._closed
+
+    @property
+    def video_size(self) -> tuple[int, int]:
+        with self._size_lock:
+            return self._video_size
+
+    @property
+    def last_device_clipboard(self) -> Optional[str]:
+        with self._ack_lock:
+            return self._last_device_clipboard
+
+    def update_video_size(self, width: int, height: int) -> None:
+        w, h = int(width), int(height)
+        if w <= 0 or h <= 0:
+            return
+        with self._size_lock:
+            self._video_size = (w, h)
+
+    def _ack_reader_loop(self) -> None:
+        try:
+            self._sock.settimeout(0.5)
+        except Exception:
+            pass
+
+        while not self._closed:
+            try:
+                head = self._sock.recv(1)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            except Exception:
+                break
+            if not head:
+                break
+
+            msg_type = head[0]
+            try:
+                if msg_type == self.DEVICE_MSG_TYPE_ACK_CLIPBOARD:
+                    payload = _recv_exact(self._sock, 8)
+                    seq = struct.unpack(">Q", payload)[0]
+                    with self._ack_lock:
+                        self._acked_seqs.add(seq)
+                        ev = self._ack_events.get(seq)
+                        if ev is not None:
+                            ev.set()
+                elif msg_type == self.DEVICE_MSG_TYPE_CLIPBOARD:
+                    len_bytes = _recv_exact(self._sock, 4)
+                    length = struct.unpack(">I", len_bytes)[0]
+                    if length > 4 * 1024 * 1024:
+                        break
+                    text_bytes = _recv_exact(self._sock, length) if length > 0 else b""
+                    with self._ack_lock:
+                        self._last_device_clipboard = text_bytes.decode("utf-8", errors="replace")
+                elif msg_type == self.DEVICE_MSG_TYPE_UHID_OUTPUT:
+                    meta = _recv_exact(self._sock, 4)
+                    _, size = struct.unpack(">HH", meta)
+                    if size > 0:
+                        _recv_exact(self._sock, size)
+                else:
+                    # Unknown device message type; avoid desyncing the control stream
+                    break
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+
+        self._closed = True
+        with self._ack_lock:
+            for ev in self._ack_events.values():
+                ev.set()
+
+    def _pack_touch(
+        self,
+        action: int,
+        pointer_id: int,
+        vx: int,
+        vy: int,
+        vw: int,
+        vh: int,
+        pressure: int,
+    ) -> bytes:
+        return struct.pack(
+            ">BBqiiHHHII",
+            self.TYPE_INJECT_TOUCH_EVENT,
+            action,
+            pointer_id,
+            vx,
+            vy,
+            vw,
+            vh,
+            pressure,
+            0,
+            0,
+        )
+
+    def _map_coords(self, phys_x: int, phys_y: int, phys_w: int, phys_h: int) -> tuple[int, int, int, int]:
+        vw, vh = self.video_size
+        if phys_w > 0 and phys_h > 0:
+            vx = int(round(phys_x * vw / float(phys_w)))
+            vy = int(round(phys_y * vh / float(phys_h)))
+        else:
+            vx = int(phys_x)
+            vy = int(phys_y)
+        vx = max(0, min(max(0, vw - 1), vx))
+        vy = max(0, min(max(0, vh - 1), vy))
+        return (vx, vy, vw, vh)
+
+    def _send_bytes(self, data: bytes) -> None:
+        with self._send_lock:
+            if self._closed:
+                raise RuntimeError("ScrcpyController is closed")
+            try:
+                self._sock.sendall(data)
+            except Exception:
+                self._closed = True
+                self._active_pointers.clear()
+                raise
+
+    def cancel_active_pointers(self) -> None:
+        """Send `AMOTION_EVENT_ACTION_CANCEL` for all currently down pointers and clear tracking."""
+        with self._send_lock:
+            active = list(self._active_pointers.items())
+            self._active_pointers.clear()
+            if self._closed or not active:
+                return
+            for pointer_id, (vx, vy, vw, vh) in active:
+                try:
+                    pkt = self._pack_touch(self.ACTION_CANCEL, pointer_id, vx, vy, vw, vh, 0)
+                    self._sock.sendall(pkt)
+                except Exception:
+                    self._closed = True
+                    break
+
+    def close(self) -> None:
+        """Cancel any active touches, cancel pending clipboard restore timers, and close socket."""
+        with self._timer_lock:
+            timers = list(self._restore_timers)
+            self._restore_timers.clear()
+        for t in timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+        try:
+            self.cancel_active_pointers()
+        except Exception:
+            pass
+
+        self._closed = True
+        with self._ack_lock:
+            for ev in self._ack_events.values():
+                ev.set()
+
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+        if threading.current_thread() is not self._reader_thread and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=0.5)
+
+    def tap(
+        self,
+        phys_x: int,
+        phys_y: int,
+        phys_w: int,
+        phys_h: int,
+        duration_ms: int = 10,
+    ) -> bool:
+        if self._closed:
+            return False
+        pointer_id = 0
+        with self._gesture_lock:
+            vx, vy, vw, vh = self._map_coords(phys_x, phys_y, phys_w, phys_h)
+            try:
+                down_pkt = self._pack_touch(self.ACTION_DOWN, pointer_id, vx, vy, vw, vh, 0xFFFF)
+                with self._send_lock:
+                    if self._closed:
+                        return False
+                    self._sock.sendall(down_pkt)
+                    self._active_pointers[pointer_id] = (vx, vy, vw, vh)
+
+                if duration_ms > 0:
+                    time.sleep(duration_ms / 1000.0)
+
+                up_pkt = self._pack_touch(self.ACTION_UP, pointer_id, vx, vy, vw, vh, 0)
+                with self._send_lock:
+                    if self._closed:
+                        self._active_pointers.pop(pointer_id, None)
+                        return False
+                    self._sock.sendall(up_pkt)
+                    self._active_pointers.pop(pointer_id, None)
+                return True
+            except Exception:
+                self.cancel_active_pointers()
+                return False
+
+    def long_press(
+        self,
+        phys_x: int,
+        phys_y: int,
+        phys_w: int,
+        phys_h: int,
+        duration_ms: int = 650,
+    ) -> bool:
+        return self.tap(phys_x, phys_y, phys_w, phys_h, duration_ms=duration_ms)
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        phys_w: int,
+        phys_h: int,
+        duration_ms: int = 250,
+        steps: int = 12,
+    ) -> bool:
+        if self._closed:
+            return False
+        pointer_id = 0
+        eff_steps = max(1, int(steps))
+        step_sleep = max(0.0, float(duration_ms) / 1000.0) / float(eff_steps)
+
+        with self._gesture_lock:
+            vx1, vy1, vw, vh = self._map_coords(x1, y1, phys_w, phys_h)
+            vx2, vy2, _, _ = self._map_coords(x2, y2, phys_w, phys_h)
+            try:
+                down_pkt = self._pack_touch(self.ACTION_DOWN, pointer_id, vx1, vy1, vw, vh, 0xFFFF)
+                with self._send_lock:
+                    if self._closed:
+                        return False
+                    self._sock.sendall(down_pkt)
+                    self._active_pointers[pointer_id] = (vx1, vy1, vw, vh)
+
+                for i in range(1, eff_steps + 1):
+                    if step_sleep > 0:
+                        time.sleep(step_sleep)
+                    frac = i / float(eff_steps)
+                    cx = max(0, min(max(0, vw - 1), int(round(vx1 + (vx2 - vx1) * frac))))
+                    cy = max(0, min(max(0, vh - 1), int(round(vy1 + (vy2 - vy1) * frac))))
+                    move_pkt = self._pack_touch(self.ACTION_MOVE, pointer_id, cx, cy, vw, vh, 0xFFFF)
+                    with self._send_lock:
+                        if self._closed:
+                            self._active_pointers.pop(pointer_id, None)
+                            return False
+                        self._sock.sendall(move_pkt)
+                        self._active_pointers[pointer_id] = (cx, cy, vw, vh)
+
+                up_pkt = self._pack_touch(self.ACTION_UP, pointer_id, vx2, vy2, vw, vh, 0)
+                with self._send_lock:
+                    if self._closed:
+                        self._active_pointers.pop(pointer_id, None)
+                        return False
+                    self._sock.sendall(up_pkt)
+                    self._active_pointers.pop(pointer_id, None)
+                return True
+            except Exception:
+                self.cancel_active_pointers()
+                return False
+
+    def inject_keycode(self, keycode: int, metastate: int = 0) -> bool:
+        if self._closed:
+            return False
+        down_pkt = struct.pack(">BBiii", self.TYPE_INJECT_KEYCODE, self.ACTION_DOWN, int(keycode), 0, int(metastate))
+        up_pkt = struct.pack(">BBiii", self.TYPE_INJECT_KEYCODE, self.ACTION_UP, int(keycode), 0, int(metastate))
+        try:
+            self._send_bytes(down_pkt + up_pkt)
+            return True
+        except Exception:
+            return False
+
+    def inject_text(self, text: str) -> bool:
+        encoded = text.encode("utf-8")
+        if len(encoded) > self.MAX_TEXT_BYTES:
+            raise ValueError(
+                f"Text byte length {len(encoded)} exceeds MAX_TEXT_BYTES ({self.MAX_TEXT_BYTES})"
+            )
+        if self._closed:
+            return False
+        pkt = struct.pack(">BI", self.TYPE_INJECT_TEXT, len(encoded)) + encoded
+        try:
+            self._send_bytes(pkt)
+            return True
+        except Exception:
+            return False
+
+    def _send_set_clipboard(
+        self,
+        text: str,
+        *,
+        paste: bool,
+        ack_timeout_s: float = 0.5,
+    ) -> tuple[bool, Optional[float], int, int]:
+        encoded = text.encode("utf-8")
+        if len(encoded) > self.MAX_TEXT_BYTES:
+            raise ValueError(
+                f"Clipboard text byte length {len(encoded)} exceeds MAX_TEXT_BYTES ({self.MAX_TEXT_BYTES})"
+            )
+        with self._ack_lock:
+            self._clip_seq += 1
+            seq = self._clip_seq
+            ev = threading.Event()
+            self._ack_events[seq] = ev
+
+        pkt = struct.pack(">BQBI", self.TYPE_SET_CLIPBOARD, seq, 1 if paste else 0, len(encoded)) + encoded
+        t0 = time.perf_counter()
+        try:
+            self._send_bytes(pkt)
+            signaled = ev.wait(timeout=max(0.0, float(ack_timeout_s)))
+            with self._ack_lock:
+                acked = signaled and (seq in self._acked_seqs)
+                self._acked_seqs.discard(seq)
+            ack_ms = round((time.perf_counter() - t0) * 1000.0, 1) if acked else None
+            return (acked, ack_ms, seq, len(encoded))
+        finally:
+            with self._ack_lock:
+                self._ack_events.pop(seq, None)
+
+    def set_clipboard_paste(
+        self,
+        text: str,
+        clear: bool = False,
+        restore_delay_s: float = 0.30,
+        backup_clipboard: Optional[str] = None,
+        ack_timeout_s: float = 0.5,
+    ) -> dict[str, Any]:
+        encoded = text.encode("utf-8")
+        if len(encoded) > self.MAX_TEXT_BYTES:
+            raise ValueError(
+                f"Clipboard text byte length {len(encoded)} exceeds MAX_TEXT_BYTES ({self.MAX_TEXT_BYTES})"
+            )
+        if backup_clipboard is not None:
+            backup_bytes = backup_clipboard.encode("utf-8")
+            if len(backup_bytes) > self.MAX_TEXT_BYTES:
+                raise ValueError(
+                    f"Backup clipboard byte length {len(backup_bytes)} exceeds MAX_TEXT_BYTES ({self.MAX_TEXT_BYTES})"
+                )
+        if self._closed:
+            return {"ok": False, "error": "ScrcpyController is closed", "acked": False, "ack_ms": None}
+
+        with device_clipboard_lock(self.serial):
+            if clear:
+                # Ctrl+A (KEYCODE_A=29, META_CTRL_ON=0x1000 | META_CTRL_LEFT_ON=0x2000) + KEYCODE_DEL=67
+                if not self.inject_keycode(29, metastate=0x1000 | 0x2000):
+                    return {"ok": False, "error": "Failed to inject Ctrl+A", "acked": False, "ack_ms": None}
+                if not self.inject_keycode(67, metastate=0):
+                    return {"ok": False, "error": "Failed to inject DEL", "acked": False, "ack_ms": None}
+            try:
+                acked, ack_ms, seq, n_bytes = self._send_set_clipboard(
+                    text,
+                    paste=True,
+                    ack_timeout_s=ack_timeout_s,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "acked": False, "ack_ms": None}
+
+        restore_scheduled = False
+        if backup_clipboard is not None and not self._closed:
+            delay = max(0.25, float(restore_delay_s))
+
+            def _restore() -> None:
+                if self._closed:
+                    return
+                try:
+                    with device_clipboard_lock(self.serial):
+                        if not self._closed:
+                            self._send_set_clipboard(backup_clipboard, paste=False, ack_timeout_s=0.3)
+                except Exception:
+                    pass
+                finally:
+                    with self._timer_lock:
+                        try:
+                            self._restore_timers.remove(timer)
+                        except ValueError:
+                            pass
+
+            timer = threading.Timer(delay, _restore)
+            timer.daemon = True
+            with self._timer_lock:
+                self._restore_timers.append(timer)
+            timer.start()
+            restore_scheduled = True
+
+        return {
+            "ok": True,
+            "acked": acked,
+            "ack_ms": ack_ms,
+            "seq": seq,
+            "bytes": n_bytes,
+            "restore_scheduled": restore_scheduled,
+        }
 
 
 def _terminate_proc(proc: Optional[subprocess.Popen[Any]], timeout: float = 2.0) -> None:
@@ -375,10 +953,11 @@ def _terminate_proc(proc: Optional[subprocess.Popen[Any]], timeout: float = 2.0)
 class AndroidStreamWorker:
     """Background daemon thread continuously decoding device video into a `FrameSlot`."""
 
-    def __init__(self, serial: str, max_size: int = 540, fps: int = 15) -> None:
+    def __init__(self, serial: str, max_size: int = 540, fps: int = 15, enable_control: bool = True) -> None:
         self.serial = serial
         self.max_size = max(120, int(max_size))
         self.fps = max(1, min(60, int(fps)))
+        self.enable_control = bool(enable_control)
         self.slot = FrameSlot(max_recent=16)
         self.backend: str = "starting"
         self.degraded: bool = False
@@ -391,9 +970,17 @@ class AndroidStreamWorker:
         self._proc_lock = threading.Lock()
         self._active_procs: list[subprocess.Popen[Any]] = []
         self._active_forward_port: Optional[int] = None
+        self._controller: Optional[ScrcpyController] = None
         self._scrcpy_pushed = False
         self._screen_size: Optional[tuple[int, int]] = None
         self._thread: Optional[threading.Thread] = None
+
+    def get_controller(self) -> Optional[ScrcpyController]:
+        with self._proc_lock:
+            ctrl = self._controller
+        if ctrl is not None and ctrl.is_alive:
+            return ctrl
+        return None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -420,11 +1007,19 @@ class AndroidStreamWorker:
             self._active_procs.append(proc)
 
     def _cleanup_active_resources(self) -> None:
+        self.slot.set_stream_alive(False)
         with self._proc_lock:
             procs = list(self._active_procs)
             self._active_procs.clear()
             port = self._active_forward_port
             self._active_forward_port = None
+            ctrl = self._controller
+            self._controller = None
+        if ctrl is not None:
+            try:
+                ctrl.close()
+            except Exception:
+                pass
         for p in procs:
             _terminate_proc(p, timeout=1.5)
         if port is not None:
@@ -525,7 +1120,7 @@ class AndroidStreamWorker:
         self._ensure_scrcpy_pushed(jar_path)
         adb = find_adb()
         port = _find_free_port()
-        scid = generate_scid()
+        scid = normalize_scid(generate_scid())
 
         fwd = run_adb(["forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"], serial=self.serial, timeout=8.0, check=False)
         if fwd.returncode != 0:
@@ -534,29 +1129,53 @@ class AndroidStreamWorker:
         with self._proc_lock:
             self._active_forward_port = port
 
-        server_args = [
-            f"CLASSPATH={_REMOTE_SCRCPY_JAR}",
-            "app_process",
-            "/",
-            "com.genymobile.scrcpy.Server",
-            version,
-            f"scid={scid}",
-            "log_level=error",
-            "tunnel_forward=true",
-            "audio=false",
-            "control=false",
-            "cleanup=false",
-            f"max_size={self.max_size}",
-            f"max_fps={self.fps}",
-        ]
-        if caps.get("raw_stream"):
-            server_args.append("raw_stream=true")
+        major = _parse_major_version(version)
+        use_dual_socket = self.enable_control and major >= 5 and caps.get("control", True)
+
+        if use_dual_socket:
+            server_args = [
+                f"CLASSPATH={_REMOTE_SCRCPY_JAR}",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                version,
+                f"scid={scid}",
+                "log_level=error",
+                "tunnel_forward=true",
+                "video=true",
+                "audio=false",
+                "control=true",
+                "cleanup=false",
+                f"max_size={self.max_size}",
+                f"max_fps={self.fps}",
+                "send_dummy_byte=true",
+                "send_device_meta=false",
+                "send_frame_meta=false",
+            ]
         else:
-            server_args.extend(["send_frame_meta=false", "send_device_meta=false"])
-            if caps.get("send_codec_meta"):
-                server_args.append("send_codec_meta=false")
-            if caps.get("send_dummy_byte"):
-                server_args.append("send_dummy_byte=false")
+            server_args = [
+                f"CLASSPATH={_REMOTE_SCRCPY_JAR}",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                version,
+                f"scid={scid}",
+                "log_level=error",
+                "tunnel_forward=true",
+                "audio=false",
+                "control=false",
+                "cleanup=false",
+                f"max_size={self.max_size}",
+                f"max_fps={self.fps}",
+            ]
+            if caps.get("raw_stream"):
+                server_args.append("raw_stream=true")
+            else:
+                server_args.extend(["send_frame_meta=false", "send_device_meta=false"])
+                if caps.get("send_codec_meta"):
+                    server_args.append("send_codec_meta=false")
+                if caps.get("send_dummy_byte"):
+                    server_args.append("send_dummy_byte=false")
 
         server_cmd = [adb, "-s", self.serial, "shell", " ".join(server_args)]
         server_proc = subprocess.Popen(
@@ -566,94 +1185,152 @@ class AndroidStreamWorker:
         )
         self._register_proc(server_proc)
 
-        # Wait briefly and connect to forwarded TCP stream
         sock: Optional[socket.socket] = None
+        control_sock: Optional[socket.socket] = None
+        ctrl: Optional[ScrcpyController] = None
         first = b""
         deadline = time.monotonic() + 3.5
-        while time.monotonic() < deadline and not self._stop_event.is_set():
-            if server_proc.poll() is not None:
-                raise RuntimeError(f"scrcpy-server exited prematurely (exit {server_proc.returncode})")
-            try:
-                s = socket.create_connection(("127.0.0.1", port), timeout=1.0)
-                s.settimeout(2.0)
-                # Peek or read initial bytes to confirm server accepted the tunnel
-                first = s.recv(4096)
-                if first:
-                    sock = s
-                    break
-                s.close()
-                time.sleep(0.08)
-            except OSError:
-                time.sleep(0.08)
-            except Exception:
-                time.sleep(0.08)
 
-        if sock is None:
-            raise RuntimeError("Timed out connecting to scrcpy-server H.264 stream")
-
-        ffmpeg_cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-q:v",
-            "5",
-            "pipe:1",
-        ]
-        ff_proc = subprocess.Popen(
-            ffmpeg_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        self._register_proc(ff_proc)
-
-        def _pump_h264() -> None:
-            try:
-                assert ff_proc.stdin is not None
-                ff_proc.stdin.write(first)
-                ff_proc.stdin.flush()
-                sock.settimeout(1.5)
-                while not self._stop_event.is_set():
-                    try:
-                        data = sock.recv(65536)
-                    except socket.timeout:
-                        if server_proc.poll() is not None:
+        try:
+            while time.monotonic() < deadline and not self._stop_event.is_set():
+                if server_proc.poll() is not None:
+                    raise RuntimeError(f"scrcpy-server exited prematurely (exit {server_proc.returncode})")
+                s: Optional[socket.socket] = None
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                    s.settimeout(2.0)
+                    if use_dual_socket:
+                        # scrcpy tunnel_forward=true sends 1B dummy (0x00) on video_sock once listening
+                        dummy = _recv_exact(s, 1)
+                        if dummy == b"\x00":
+                            sock = s
                             break
-                        continue
-                    if not data:
-                        break
-                    ff_proc.stdin.write(data)
-            except Exception:
-                pass
-            finally:
+                        s.close()
+                        time.sleep(0.08)
+                    else:
+                        first = s.recv(4096)
+                        if first:
+                            sock = s
+                            break
+                        s.close()
+                        time.sleep(0.08)
+                except (EOFError, OSError):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                    time.sleep(0.08)
+                except Exception:
+                    if s is not None:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                    time.sleep(0.08)
+
+            if sock is None:
+                raise RuntimeError("Timed out connecting to scrcpy-server H.264 stream")
+
+            if use_dual_socket:
+                control_sock = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+                try:
+                    control_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                sock.settimeout(3.0)
+                _codec_id, _flags, video_w, video_h = _read_scrcpy_codec_meta(sock, major_version=major)
+                ctrl = ScrcpyController(self.serial, control_sock, (video_w, video_h))
+                with self._proc_lock:
+                    self._controller = ctrl
+
+            ffmpeg_cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ]
+            ff_proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            self._register_proc(ff_proc)
+
+            def _pump_h264() -> None:
+                assert sock is not None
+                try:
+                    assert ff_proc.stdin is not None
+                    if first:
+                        ff_proc.stdin.write(first)
+                    sock.settimeout(1.5)
+                    while not self._stop_event.is_set():
+                        try:
+                            data = sock.recv(65536)
+                        except socket.timeout:
+                            if server_proc.poll() is not None:
+                                break
+                            continue
+                        if not data:
+                            break
+                        ff_proc.stdin.write(data)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    try:
+                        if ff_proc.stdin:
+                            ff_proc.stdin.close()
+                    except Exception:
+                        pass
+
+            pump_thread = threading.Thread(target=_pump_h264, name="aap-h264-pump", daemon=True)
+            pump_thread.start()
+
+            self.backend = "scrcpy_server"
+            self.degraded = False
+            self.last_error = None
+            got_any = self._consume_mjpeg_pipe(ff_proc)
+            pump_thread.join(timeout=1.5)
+            return got_any
+        finally:
+            self.slot.set_stream_alive(False)
+            with self._proc_lock:
+                if self._controller is ctrl:
+                    self._controller = None
+            if ctrl is not None:
+                try:
+                    ctrl.close()
+                except Exception:
+                    pass
+            elif control_sock is not None:
+                try:
+                    control_sock.close()
+                except Exception:
+                    pass
+            if sock is not None:
                 try:
                     sock.close()
                 except Exception:
                     pass
-                try:
-                    if ff_proc.stdin:
-                        ff_proc.stdin.close()
-                except Exception:
-                    pass
-
-        pump_thread = threading.Thread(target=_pump_h264, name="aap-h264-pump", daemon=True)
-        pump_thread.start()
-
-        self.backend = "scrcpy_server"
-        self.degraded = False
-        self.last_error = None
-        got_any = self._consume_mjpeg_pipe(ff_proc)
-        pump_thread.join(timeout=1.5)
-        return got_any
 
     def _run_screenrecord_session(self, ffmpeg: str) -> bool:
         adb = find_adb()
@@ -687,9 +1364,17 @@ class AndroidStreamWorker:
             "mjpeg",
             "-q:v",
             "5",
+            "-flush_packets",
+            "1",
             "pipe:1",
         ]
-        ff_proc = subprocess.Popen(ff_cmd, stdin=sr_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ff_proc = subprocess.Popen(
+            ff_cmd,
+            stdin=sr_proc.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
         self._register_proc(ff_proc)
         if sr_proc.stdout is not None:
             sr_proc.stdout.close()
@@ -697,28 +1382,58 @@ class AndroidStreamWorker:
         self.backend = "screenrecord"
         self.degraded = False
         self.last_error = None
-        return self._consume_mjpeg_pipe(ff_proc)
+        try:
+            return self._consume_mjpeg_pipe(ff_proc)
+        finally:
+            self.slot.set_stream_alive(False)
 
     def _consume_mjpeg_pipe(self, ff_proc: subprocess.Popen[Any]) -> bool:
         parser = MjpegParser()
         got_any = False
         assert ff_proc.stdout is not None
+        fd: Optional[int] = None
+        try:
+            maybe_fd = ff_proc.stdout.fileno()
+            if isinstance(maybe_fd, int) and maybe_fd >= 0:
+                fd = maybe_fd
+        except Exception:
+            fd = None
+
         while not self._stop_event.is_set():
-            chunk = ff_proc.stdout.read(65536)
+            if fd is not None:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+            else:
+                chunk = ff_proc.stdout.read(65536)
             if not chunk:
                 break
             for jpeg in parser.feed(chunk):
-                self.slot.put(jpeg, screen_size=self._screen_size)
+                jw, jh = _parse_jpeg_size(jpeg)
+                if jw > 0 and jh > 0:
+                    ctrl = self._controller
+                    if ctrl is not None:
+                        ctrl.update_video_size(jw, jh)
+                    if self._screen_size is not None:
+                        sw, sh = self._screen_size
+                        if jw != jh and sw != sh and (jw > jh) != (sw > sh):
+                            self._screen_size = (sh, sw)
+                self.slot.put(jpeg, width=jw, height=jh, screen_size=self._screen_size)
+                if not got_any:
+                    self.slot.set_stream_alive(True)
                 self.frames_received += 1
                 got_any = True
         return got_any
 
     def status(self) -> dict[str, Any]:
+        ctrl = self.get_controller()
         return {
             "serial": self.serial,
             "running": self.is_running(),
             "backend": self.backend,
             "degraded": self.degraded,
+            "control_ready": ctrl is not None,
             "last_error": self.last_error,
             "max_size": self.max_size,
             "fps": self.fps,
@@ -736,14 +1451,25 @@ class StreamManager:
         self._lock = threading.Lock()
         self._workers: dict[str, AndroidStreamWorker] = {}
 
-    def start_stream(self, serial: str, max_size: int = 540, fps: int = 15) -> dict[str, Any]:
+    def start_stream(
+        self,
+        serial: str,
+        max_size: int = 540,
+        fps: int = 15,
+        enable_control: bool = True,
+    ) -> dict[str, Any]:
         with self._lock:
             existing = self._workers.get(serial)
             if existing is not None and existing.is_running():
                 st = existing.status()
                 st["already_running"] = True
                 return {"ok": True, **st}
-            worker = AndroidStreamWorker(serial=serial, max_size=max_size, fps=fps)
+            worker = AndroidStreamWorker(
+                serial=serial,
+                max_size=max_size,
+                fps=fps,
+                enable_control=enable_control,
+            )
             self._workers[serial] = worker
             worker.start()
         st = worker.status()
@@ -788,6 +1514,21 @@ class StreamManager:
                 return None
             return w.slot
 
+    def get_worker(self, serial: str) -> Optional[AndroidStreamWorker]:
+        with self._lock:
+            w = self._workers.get(serial)
+            if w is None or not w.is_running():
+                return None
+            return w
+
+    def get_controller(self, serial: str) -> Optional[ScrcpyController]:
+        with self._lock:
+            w = self._workers.get(serial)
+            if w is None or not w.is_running():
+                return None
+        getter = getattr(w, "get_controller", None)
+        return getter() if callable(getter) else None
+
     def get_frame_by_id(self, frame_id: str) -> Optional[tuple[str, FrameData]]:
         with self._lock:
             workers = list(self._workers.items())
@@ -799,7 +1540,7 @@ class StreamManager:
 
 
 @dataclass
-class _ActiveRecording:
+class RecordSession:
     serial: str
     mode: str
     path: str
@@ -807,6 +1548,7 @@ class _ActiveRecording:
     max_size: int
     fps: int
     analyze: bool
+    annotate: bool = False
     proc: Optional[subprocess.Popen[Any]] = None
     slot: Optional[FrameSlot] = None
     sink: Optional[TeeFrameSink] = None
@@ -814,6 +1556,13 @@ class _ActiveRecording:
     remote_path: Optional[str] = None
     frames_written: int = 0
     first_frame_ts: Optional[float] = None
+    screen_size: Optional[tuple[int, int]] = None
+    session: Optional[str] = None
+    written_frames: list[dict[str, Any]] = field(default_factory=list)
+    action_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+_ActiveRecording = RecordSession
 
 
 def _records_dir() -> Path:
@@ -822,8 +1571,28 @@ def _records_dir() -> Path:
     return d
 
 
-def _record_state_path(serial: str) -> Path:
+def _record_state_path(serial: str, session: Optional[str] = None) -> Path:
+    eff_session = _safe_session(session if session is not None else os.environ.get("AAP_SESSION"))
+    if eff_session:
+        return _records_dir() / f"{_safe_serial(serial)}-{eff_session}.json"
     return _records_dir() / f"{_safe_serial(serial)}.json"
+
+
+def _extract_temporal_anomalies(analysis: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(analysis, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for kind, key in (
+        ("flash", "flash_events"),
+        ("black", "black_events"),
+        ("white", "white_events"),
+    ):
+        for ev in analysis.get(key) or []:
+            if isinstance(ev, dict):
+                item = dict(ev)
+                item.setdefault("type", kind)
+                out.append(item)
+    return out
 
 
 def _pid_alive(pid: int) -> bool:
@@ -845,16 +1614,22 @@ class RecordManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._sessions: dict[str, _ActiveRecording] = {}
+        self._sessions: dict[str, RecordSession] = {}
 
-    def _save_state_file(self, serial: str, payload: dict[str, Any]) -> None:
+    def _save_state_file(self, serial: str, payload: dict[str, Any], session: Optional[str] = None) -> None:
         try:
-            _record_state_path(serial).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            eff_session = _safe_session(session if session is not None else os.environ.get("AAP_SESSION"))
+            if eff_session:
+                payload = {**payload, "session": eff_session}
+            _record_state_path(serial, session=session).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
         except OSError:
             pass
 
-    def _load_state_file(self, serial: str) -> Optional[dict[str, Any]]:
-        p = _record_state_path(serial)
+    def _load_state_file(self, serial: str, session: Optional[str] = None) -> Optional[dict[str, Any]]:
+        p = _record_state_path(serial, session=session)
         if not p.is_file():
             return None
         try:
@@ -863,13 +1638,31 @@ class RecordManager:
         except Exception:
             return None
 
-    def _clear_state_file(self, serial: str) -> None:
-        p = _record_state_path(serial)
+    def _clear_state_file(self, serial: str, session: Optional[str] = None) -> None:
+        p = _record_state_path(serial, session=session)
         try:
             if p.exists():
                 p.unlink()
         except OSError:
             pass
+
+    def record_action_event(self, serial: str, event: dict[str, Any]) -> None:
+        """Append action telemetry to an active recording session for offline `--annotate` rendering."""
+        if not serial or not isinstance(event, dict):
+            return
+        with self._lock:
+            rec = self._sessions.get(serial)
+            if rec is None:
+                return
+            entry = dict(event)
+            entry.setdefault("ts", time.time())
+            if not entry.get("frame_id") and rec.slot is not None:
+                latest = rec.slot.get_latest(max_age_ms=1500.0, allow_stale_if_alive=True)
+                if latest is not None:
+                    entry["frame_id"] = latest.frame_id
+                    if rec.screen_size is None and latest.screen_size is not None:
+                        rec.screen_size = latest.screen_size
+            rec.action_events.append(entry)
 
     def start_recording(
         self,
@@ -878,11 +1671,13 @@ class RecordManager:
         max_size: int = 540,
         fps: int = 20,
         analyze: bool = True,
+        annotate: bool = False,
     ) -> dict[str, Any]:
+        eff_session = _safe_session(os.environ.get("AAP_SESSION")) or None
         with self._lock:
             if serial in self._sessions:
                 raise RuntimeError(f"Recording already active for device {serial!r}. Stop it first with `aap record stop`.")
-            persisted = self._load_state_file(serial)
+            persisted = self._load_state_file(serial, session=eff_session)
             if persisted and _pid_alive(int(persisted.get("pid") or 0)):
                 raise RuntimeError(
                     f"Recording already active for device {serial!r} (pid={persisted.get('pid')}). "
@@ -897,6 +1692,7 @@ class RecordManager:
 
         eff_max_size = max(120, int(max_size))
         eff_fps = max(1, min(60, int(fps)))
+        eff_annotate = bool(annotate)
         ffmpeg = shutil.which("ffmpeg")
         slot = get_stream_manager().get_slot(serial)
 
@@ -934,7 +1730,7 @@ class RecordManager:
             ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             analyzer = TemporalAnalyzer() if analyze else None
-            rec = _ActiveRecording(
+            rec = RecordSession(
                 serial=serial,
                 mode="stream_tee",
                 path=str(dest),
@@ -942,18 +1738,31 @@ class RecordManager:
                 max_size=eff_max_size,
                 fps=eff_fps,
                 analyze=analyze,
+                annotate=eff_annotate,
                 proc=proc,
                 slot=slot,
                 analyzer=analyzer,
+                session=eff_session,
             )
 
             def _consume_frame(frame: FrameData) -> None:
                 if rec.first_frame_ts is None:
                     rec.first_frame_ts = frame.timestamp
+                if frame.screen_size and rec.screen_size is None:
+                    rec.screen_size = frame.screen_size
                 if proc.stdin is not None and proc.poll() is None:
+                    written_idx = rec.frames_written
                     proc.stdin.write(frame.jpeg_bytes)
                     proc.stdin.flush()
                     rec.frames_written += 1
+                    if rec.annotate:
+                        rec.written_frames.append(
+                            {
+                                "idx": written_idx,
+                                "frame_id": frame.frame_id,
+                                "ts": frame.timestamp,
+                            }
+                        )
                 if analyzer is not None:
                     ts_ms = max(0.0, (frame.timestamp - rec.first_frame_ts) * 1000.0)
                     analyzer.add_frame(frame.get_fingerprint(), ts_ms)
@@ -963,7 +1772,7 @@ class RecordManager:
             slot.attach_sink(sink.on_frame)
 
             # Seed immediately with latest frame if available so short recordings never produce 0-frame MP4s
-            latest = slot.get_latest(max_age_ms=1500.0)
+            latest = slot.get_latest(max_age_ms=1500.0, allow_stale_if_alive=True)
             if latest is not None:
                 sink.on_frame(latest)
 
@@ -982,7 +1791,9 @@ class RecordManager:
                     "max_size": eff_max_size,
                     "fps": eff_fps,
                     "analyze": analyze,
+                    "annotate": eff_annotate,
                 },
+                session=eff_session,
             )
             return {
                 "ok": True,
@@ -993,6 +1804,7 @@ class RecordManager:
                 "max_size": eff_max_size,
                 "fps": eff_fps,
                 "analyze": analyze,
+                "annotate": eff_annotate,
             }
 
         # Mode 2: scrcpy fallback (or adb screenrecord if scrcpy unavailable)
@@ -1035,7 +1847,7 @@ class RecordManager:
             mode = "adb_screenrecord"
 
         started_at = time.time()
-        rec = _ActiveRecording(
+        rec = RecordSession(
             serial=serial,
             mode=mode,
             path=str(dest),
@@ -1043,8 +1855,10 @@ class RecordManager:
             max_size=eff_max_size,
             fps=eff_fps,
             analyze=analyze,
+            annotate=eff_annotate,
             proc=proc,
             remote_path=remote_path,
+            session=eff_session,
         )
         with self._lock:
             self._sessions[serial] = rec
@@ -1061,7 +1875,9 @@ class RecordManager:
                 "max_size": eff_max_size,
                 "fps": eff_fps,
                 "analyze": analyze,
+                "annotate": eff_annotate,
             },
+            session=eff_session,
         )
         return {
             "ok": True,
@@ -1073,14 +1889,26 @@ class RecordManager:
             "max_size": eff_max_size,
             "fps": eff_fps,
             "analyze": analyze,
+            "annotate": eff_annotate,
         }
 
-    def stop_recording(self, serial: str, analyze: Optional[bool] = None) -> dict[str, Any]:
+    def stop_recording_split(
+        self,
+        serial: str,
+        analyze: Optional[bool] = None,
+        annotate: Optional[bool] = None,
+    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+        """Finalize the raw MP4 + temporal analysis and return `(result_dict, annotation_job_or_None)`.
+
+        Allows the daemon to release `exec_lock` BEFORE running heavy offline Pillow + ffmpeg
+        annotation via `annotator.annotate_recording(**annotation_job)`.
+        """
         with self._lock:
             rec = self._sessions.pop(serial, None)
 
         if rec is not None:
             eff_analyze = rec.analyze if analyze is None else bool(analyze)
+            eff_annotate = rec.annotate if annotate is None else bool(annotate)
             duration_ms = round(max(0.0, (time.time() - rec.started_at) * 1000.0), 1)
             analysis: Optional[dict[str, Any]] = None
             analysis_error: Optional[str] = None
@@ -1141,7 +1969,7 @@ class RecordManager:
                     except Exception as exc:
                         analysis_error = str(exc)
 
-            self._clear_state_file(serial)
+            self._clear_state_file(serial, session=rec.session)
             file_bytes = Path(rec.path).stat().st_size if Path(rec.path).is_file() else 0
             payload: dict[str, Any] = {
                 "ok": True,
@@ -1160,17 +1988,33 @@ class RecordManager:
                 payload["analysis"] = analysis
             if analysis_error is not None:
                 payload["analysis_error"] = analysis_error
-            return payload
+
+            annotation_job: Optional[dict[str, Any]] = None
+            if eff_annotate and file_bytes > 0:
+                annotation_job = {
+                    "raw_mp4": rec.path,
+                    "out_mp4": None,
+                    "written_frames": list(rec.written_frames),
+                    "action_events": list(rec.action_events),
+                    "temporal_anomalies": _extract_temporal_anomalies(analysis),
+                    "fps": rec.fps,
+                    "screen_size": rec.screen_size or get_cached_window_size(serial),
+                }
+            return payload, annotation_job
 
         # Fallback: stop a persisted cross-process recording (e.g. started with --no-daemon)
-        state = self._load_state_file(serial)
+        eff_session = _safe_session(os.environ.get("AAP_SESSION")) or None
+        state = self._load_state_file(serial, session=eff_session)
         if state is None:
-            return {
-                "ok": False,
-                "serial": serial,
-                "recording": False,
-                "error": f"No active recording found for device {serial!r}.",
-            }
+            return (
+                {
+                    "ok": False,
+                    "serial": serial,
+                    "recording": False,
+                    "error": f"No active recording found for device {serial!r}.",
+                },
+                None,
+            )
 
         mode = str(state.get("mode") or "scrcpy")
         path = str(state.get("path") or "")
@@ -1178,6 +2022,8 @@ class RecordManager:
         started_at = float(state.get("started_at") or time.time())
         remote_path = state.get("remote_path")
         eff_analyze = bool(state.get("analyze", True)) if analyze is None else bool(analyze)
+        eff_annotate = bool(state.get("annotate", False)) if annotate is None else bool(annotate)
+        eff_fps = int(state.get("fps") or 15)
 
         # NEVER signal the daemon PID when stopping a daemon-owned stream_tee recording from outside!
         if mode == "stream_tee":
@@ -1190,6 +2036,10 @@ class RecordManager:
                         fwd_argv.append("--analyze")
                     elif analyze is False:
                         fwd_argv.append("--no-analyze")
+                    if annotate is True:
+                        fwd_argv.append("--annotate")
+                    elif annotate is False:
+                        fwd_argv.append("--no-annotate")
                     resp = send_daemon_request(
                         {"action": "exec", "argv": fwd_argv, "env": {}, "cwd": None},
                         timeout=30.0,
@@ -1197,30 +2047,36 @@ class RecordManager:
                     if resp.get("stdout"):
                         parsed = json.loads(resp["stdout"])
                         if isinstance(parsed, dict):
-                            return parsed
+                            return parsed, None
             except Exception:
                 pass
 
             if pid > 0 and _pid_alive(pid):
-                return {
+                return (
+                    {
+                        "ok": False,
+                        "serial": serial,
+                        "recording": True,
+                        "mode": "stream_tee",
+                        "error_code": "daemon_owned_recording",
+                        "error": (
+                            f"Active stream_tee recording for {serial!r} is owned by the running daemon (pid={pid}). "
+                            "Stop it via `aap record stop` without `--no-daemon`."
+                        ),
+                    },
+                    None,
+                )
+            self._clear_state_file(serial, session=eff_session)
+            return (
+                {
                     "ok": False,
                     "serial": serial,
-                    "recording": True,
+                    "recording": False,
                     "mode": "stream_tee",
-                    "error_code": "daemon_owned_recording",
-                    "error": (
-                        f"Active stream_tee recording for {serial!r} is owned by the running daemon (pid={pid}). "
-                        "Stop it via `aap record stop` without `--no-daemon`."
-                    ),
-                }
-            self._clear_state_file(serial)
-            return {
-                "ok": False,
-                "serial": serial,
-                "recording": False,
-                "mode": "stream_tee",
-                "error": f"Stale stream_tee recording state for {serial!r} cleared (daemon pid={pid} is no longer running).",
-            }
+                    "error": f"Stale stream_tee recording state for {serial!r} cleared (daemon pid={pid} is no longer running).",
+                },
+                None,
+            )
 
         if mode == "adb_screenrecord":
             try:
@@ -1246,7 +2102,7 @@ class RecordManager:
             run_adb(["pull", str(remote_path), path], serial=serial, timeout=30.0, check=False)
             run_adb(["shell", "rm", "-f", str(remote_path)], serial=serial, timeout=5.0, check=False)
 
-        self._clear_state_file(serial)
+        self._clear_state_file(serial, session=eff_session)
         duration_ms = round(max(0.0, (time.time() - started_at) * 1000.0), 1)
         file_bytes = Path(path).stat().st_size if (path and Path(path).is_file()) else 0
 
@@ -1271,10 +2127,40 @@ class RecordManager:
             payload["analysis"] = analysis
         if analysis_error is not None:
             payload["analysis_error"] = analysis_error
+
+        annotation_job = None
+        if eff_annotate and path and file_bytes > 0:
+            annotation_job = {
+                "raw_mp4": path,
+                "out_mp4": None,
+                "written_frames": [],
+                "action_events": [],
+                "temporal_anomalies": _extract_temporal_anomalies(analysis),
+                "fps": eff_fps,
+                "screen_size": get_cached_window_size(serial),
+            }
+        return payload, annotation_job
+
+    def stop_recording(
+        self,
+        serial: str,
+        analyze: Optional[bool] = None,
+        annotate: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        payload, annotation_job = self.stop_recording_split(serial, analyze=analyze, annotate=annotate)
+        if annotation_job is not None:
+            from .annotator import annotate_recording
+
+            ann_res = annotate_recording(**annotation_job)
+            payload["annotation"] = ann_res
+            payload["annotated"] = bool(ann_res.get("ok"))
+            if ann_res.get("ok") and isinstance(ann_res.get("bytes"), int):
+                payload["bytes"] = ann_res["bytes"]
         return payload
 
     def status(self, serial: Optional[str] = None) -> dict[str, Any]:
         recordings: dict[str, dict[str, Any]] = {}
+        eff_session = _safe_session(os.environ.get("AAP_SESSION"))
         with self._lock:
             for s, rec in self._sessions.items():
                 recordings[s] = {
@@ -1285,16 +2171,20 @@ class RecordManager:
                     "max_size": rec.max_size,
                     "fps": rec.fps,
                     "analyze": rec.analyze,
+                    "annotate": rec.annotate,
+                    "action_events_count": len(rec.action_events),
                     "elapsed_ms": round(max(0.0, (time.time() - rec.started_at) * 1000.0), 1),
                     "frames_written": rec.frames_written if rec.mode == "stream_tee" else None,
                 }
 
-        # Include persisted cross-process recordings that are still alive
+        # Include persisted cross-process recordings that are still alive in the same session
         try:
             for fp in _records_dir().glob("*.json"):
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8"))
                 except Exception:
+                    continue
+                if _safe_session(data.get("session")) != eff_session:
                     continue
                 s = str(data.get("serial") or "")
                 if not s or s in recordings:
@@ -1310,6 +2200,7 @@ class RecordManager:
                         "max_size": data.get("max_size"),
                         "fps": data.get("fps"),
                         "analyze": bool(data.get("analyze", True)),
+                        "annotate": bool(data.get("annotate", False)),
                         "elapsed_ms": round(
                             max(0.0, (time.time() - float(data.get("started_at") or time.time())) * 1000.0),
                             1,
@@ -1333,7 +2224,7 @@ class RecordManager:
             serials = list(self._sessions.keys())
         for s in serials:
             try:
-                self.stop_recording(s, analyze=False)
+                self.stop_recording(s, analyze=False, annotate=False)
             except Exception:
                 pass
 

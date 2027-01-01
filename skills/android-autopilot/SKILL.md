@@ -14,7 +14,7 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
    - Tap directly by cached index (`aap click --index N`), universal label (`aap click --label "..."` — matches BOTH `text` and `content-desc` and prefers clickable nodes/ancestors!), `resource-id` (`aap click --id <short_id>`), `text`, or `content-desc`.
    - Use `--clickable` or `--instance N` when multiple elements share identical labels.
    - For typing into Jetpack Compose, WebView, or unlabeled inputs without a `resource-id`, use `aap type "TEXT" --xy X,Y` (symmetric with `click --xy`). Pure ASCII + `--xy` (without `--clear`/`--use-ime`) degrades cleanly to pure ADB even if `uiautomator2` is unavailable.
-   - When `aap type` falls back to AdbKeyboard for Unicode input, it **restores the original system IME by default** (`--restore-ime` is on). Pass `--keep-ime` only when performing rapid consecutive Unicode inputs (then restore via `aap prep --restore` or `aap daemon stop`).
+   - **4-tier text input & scrcpy control fast path**: When `aap daemon start --stream` is running (uses bundled `scrcpy-server-5.0.1.jar`, no separate host `scrcpy` install needed; override via `AAP_SCRCPY_SERVER_JAR`), `click`, `scroll-to --click`, and `swipe` automatically route over the persistent `scrcpy` control socket (`input_backend="scrcpy_control"`, ~1–5ms) and fall back transparently to `adb shell input` if unavailable. `aap type` follows 4 tiers: (1) safe ASCII via `scrcpy_inject_text` (or `adb input text`), (2) native Accessibility `ACTION_SET_TEXT`, (3) `scrcpy_clipboard_paste` (handles Unicode/Compose/WebView without IME switch, waits for `ACK_CLIPBOARD`, restores backup clipboard after 300ms), and (4) `AdbKeyboard` fallback (auto-restores original system IME by default via `--restore-ime`; pass `--keep-ime` only for rapid consecutive Unicode inputs).
 2. **Inspect structured state before guessing why something failed.**
    - Run `aap state --pkg <package>` for a compact 3-line summary (top Activity, pixel screen size/orientation, wake state, notification/error counts; pass `--log-lines N` to include error logcat lines, or `--json` for full JSON).
    - Run `aap notifs --pkg <package>` for compact one-line-per-notification output (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`).
@@ -90,15 +90,17 @@ aap wait --wait-stable --roi 0.0,0.1,1.0,0.8 --max-ms 850 --mad-threshold 1.5 -o
 # 6. Install APK
 aap install path/to/app-debug.apk --launch com.example.app
 
-# 7. Eliminate per-command latency, stream FrameSlot & zero-token video anomaly recording
-aap daemon start --stream --stream-max-size 540 --stream-fps 15  # Persistent daemon + background scrcpy-server/ffmpeg FrameSlot
-aap daemon stream status     # Inspect active background video streams (`daemon stream start|stop|status`)
-aap daemon status            # Inspect daemon PID, uptime, cached u2 devices, active streams & recordings
+# 7. Eliminate per-command latency, scrcpy control/stream FrameSlot, sessions & annotated recording
+aap daemon start --stream --stream-max-size 540 --stream-fps 15  # Bundled scrcpy-server 5.0.1 dual-socket (FrameSlot + fast control)
+aap -S qa1 daemon start --stream                                 # Isolated session (socket, tree cache, recording state; env AAP_SESSION)
+aap daemon stream status     # Inspect active background video streams & `control_ready` (`daemon stream start|stop|status`)
+aap daemon status            # Inspect daemon PID, uptime, cached u2 devices, active streams (`control_ready`) & recordings
 aap daemon status --check    # Exit 0 if running, exit 1 if stopped (works in text & `--json` modes)
 aap daemon stop              # Stop daemon (also stops streams/recordings, restores recorded IME)
-aap record start -o /tmp/run.mp4 --max-size 540 --fps 20         # Tee from live FrameSlot or scrcpy/screenrecord fallback
-aap record stop              # Finalize MP4 + return 48x48 temporal analysis (transitions, single-frame flash, black/white frames)
+aap record start -o /tmp/run.mp4 --max-size 540 --fps 20 --annotate  # Tee from FrameSlot + burn click/swipe/guard/anomaly overlays on stop
+aap record stop              # Finalize MP4 + 48x48 temporal analysis; offline `--annotate` runs outside daemon exec_lock!
 aap record analyze /tmp/run.mp4                                  # Offline 0-token temporal anomaly scan on any MP4
+aap batch -c '[{"cmd": "click", "label": "Next", "fallbacks": [{"xy": [540, 1800]}]}]'  # Structured fallback selectors (`fallback_used`)
 aap batch -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
 aap batch --stop-on-opaque -c 'open com.game.app; observe; click --label "Play"' # Aborts on opaque_ui_surface + attaches screenshot; batch summarizes all `snapshots` & total elapsed_ms
 aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin (failed steps report top_app)
@@ -112,14 +114,16 @@ EOF
 
 ## Multi-Device, Slow-Device & JSON Mode
 
-- Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`).
+- Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`), and isolate parallel agent runs with `-S <session>` / `--session <session>` (or `AAP_SESSION`, max 32 alphanumeric/`_`/`-` chars; isolates daemon socket, tree cache, and recording state while keeping default paths unchanged when omitted).
 - Pass `--no-daemon` (or `AAP_NO_DAEMON=1`) to bypass a running local daemon for a specific call. `aap unlock` (and any `aap batch` referencing `unlock` / `--pin-env`) always bypasses the daemon automatically so PIN environment variables never leave the local process.
-- On multi-step debugging sessions, run `aap daemon start` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**. Use `aap daemon status --check` in scripts to test readiness cleanly by exit code.
+- On multi-step debugging sessions, run `aap daemon start --stream` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**, enable ~1–5ms `scrcpy` control taps/swipes/typing, and unlock 0-extra-load `FrameSlot` snaps & `--wait-stable` convergence (static live screens converge immediately with `final_mad=0.0` without `adb screencap` fallback). Use `aap daemon status --check` in scripts to test readiness cleanly by exit code.
 - On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.
 - Pass `--json` before the subcommand (`aap --json tree`, `aap --json state`, `aap --json notifs`) for structured machine parsing.
-- Configure global defaults for multi-agent setups via `AAP_DUMP_TIMEOUT` (default `6` seconds), `AAP_LOCK_TIMEOUT` (default `10` seconds for per-device write mutex), `AAP_SNAP_PRESET=agent`, `AAP_SNAP_MAX_WIDTH=540`, and `AAP_SNAP_QUALITY=60` (all `AAP_*` env vars except `AAP_DAEMON_SOCKET`/`AAP_NO_DAEMON` plus `ANDROID_SERIAL` are forwarded transparently through `aap daemon`).
+- Configure global defaults for multi-agent setups via `AAP_SESSION`, `AAP_DUMP_TIMEOUT` (default `6` seconds), `AAP_LOCK_TIMEOUT` (default `10` seconds for per-device write mutex), `AAP_SNAP_PRESET=agent`, `AAP_SNAP_MAX_WIDTH=540`, `AAP_SNAP_QUALITY=60`, and `AAP_SCRCPY_SERVER_JAR` (all `AAP_*` env vars except `AAP_DAEMON_SOCKET`/`AAP_NO_DAEMON` plus `ANDROID_SERIAL` are forwarded transparently through `aap daemon`).
 
 ## Troubleshooting
+
+- **Android 16/17 (API 36+) `uiautomator2 >= 3.17.0` `u2dir/u2.apk` push error**: `aap doctor` detects this automatically (`u2_android17_incompatible`). Ensure `uiautomator2>=3.2.0,<3.17.0` is installed.
 
 - **`INJECT_EVENTS` / click denied on Xiaomi / HyperOS**: Enable **Settings → Developer options → USB debugging (Security settings)** on the device, then re-run `aap prep`.
 - **`hierarchy_timeout` on video/live/animated screens**: Live surfaces often block `uiautomator2` XML dumps. Use the auto-attached fallback screenshot with `aap click --xy X,Y` / `aap type "..." --xy X,Y`, or tune `--dump-timeout` / `AAP_DUMP_TIMEOUT`.

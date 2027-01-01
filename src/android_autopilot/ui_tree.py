@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from .entrypoint import normalize_session_name
+
 DEFAULT_DUMP_TIMEOUT: float = 6.0
 
 
@@ -568,10 +570,59 @@ def _collect_occluded_nodes(root: ET.Element, screen_size: Optional[tuple[int, i
     return occluded
 
 
+def _subtree_has_display_id(node: ET.Element, target_str: str) -> bool:
+    for desc in node.iter("node"):
+        if desc is node:
+            continue
+        if (desc.attrib.get("display-id") or "").strip() == target_str:
+            return True
+    return False
+
+
+def _filter_xml_root_by_display(root: ET.Element, display_id: Optional[int]) -> int:
+    """Prune `<node>` subtrees belonging to other displays in-place before occlusion calculation.
+
+    On Android 11+ (API 30+), `u2.apk` emits `display-id="N"` on `<node>` elements.
+    - Nodes with `display-id` present and `!= str(display_id)` are removed (along with their subtree).
+    - Nodes without `display-id` (older Android / unit test fixtures) are kept when `display_id == 0`
+      or when inherited from an ancestor already matching `display_id`.
+    Returns the total number of `<node>` elements pruned.
+    """
+    if display_id is None:
+        return 0
+    target_str = str(int(display_id))
+    filtered = 0
+
+    def _prune(parent: ET.Element, inherited_match: bool) -> None:
+        nonlocal filtered
+        for child in list(parent):
+            if child.tag != "node":
+                continue
+            raw_did = (child.attrib.get("display-id") or "").strip()
+            if raw_did:
+                if raw_did != target_str:
+                    filtered += sum(1 for _ in child.iter("node"))
+                    parent.remove(child)
+                else:
+                    _prune(child, True)
+            else:
+                if inherited_match or target_str == "0":
+                    _prune(child, inherited_match)
+                elif _subtree_has_display_id(child, target_str):
+                    _prune(child, False)
+                else:
+                    filtered += sum(1 for _ in child.iter("node"))
+                    parent.remove(child)
+
+    _prune(root, False)
+    return filtered
+
+
 def compute_tree_quality(
     xml_content: str,
     elements: list[UiElement],
     screen_size: Optional[tuple[int, int]] = None,
+    display_id: Optional[int] = None,
 ) -> dict[str, Any]:
     interactive = [e for e in elements if e.clickable or e.editable or e.checkable or e.long_clickable]
     clickable = [e for e in elements if e.clickable]
@@ -589,6 +640,7 @@ def compute_tree_quality(
     if xml_content and xml_content.strip():
         try:
             root = ET.fromstring(xml_content)
+            _filter_xml_root_by_display(root, display_id)
             parsed_xml = True
             if sw == 0 or sh == 0:
                 for n in root.iter("node"):
@@ -700,10 +752,12 @@ def parse_hierarchy_with_meta(
     screen_size: Optional[tuple[int, int]] = None,
     include_offscreen: bool = False,
     include_occluded: bool = False,
+    display_id: Optional[int] = None,
 ) -> tuple[list[UiElement], dict[str, Any]]:
     if not xml_content or not xml_content.strip():
-        return [], {"offscreen_filtered": 0, "occluded_filtered": 0}
+        return [], {"offscreen_filtered": 0, "occluded_filtered": 0, "display_filtered": 0}
     root = ET.fromstring(xml_content)
+    display_filtered = _filter_xml_root_by_display(root, display_id)
     occluded_ids = set() if include_occluded else _collect_occluded_nodes(root, screen_size)
 
     elements: list[UiElement] = []
@@ -818,6 +872,7 @@ def parse_hierarchy_with_meta(
     meta = {
         "offscreen_filtered": offscreen_filtered,
         "occluded_filtered": occluded_filtered,
+        "display_filtered": display_filtered,
     }
     return elements, meta
 
@@ -830,6 +885,7 @@ def parse_hierarchy_xml(
     screen_size: Optional[tuple[int, int]] = None,
     include_offscreen: bool = False,
     include_occluded: bool = False,
+    display_id: Optional[int] = None,
 ) -> list[UiElement]:
     elements, _ = parse_hierarchy_with_meta(
         xml_content,
@@ -839,6 +895,7 @@ def parse_hierarchy_xml(
         screen_size=screen_size,
         include_offscreen=include_offscreen,
         include_occluded=include_occluded,
+        display_id=display_id,
     )
     return elements
 
@@ -847,6 +904,7 @@ def extract_visible_node_signatures(
     xml_content: str,
     exclude_system_ui: bool = True,
     screen_size: Optional[tuple[int, int]] = None,
+    display_id: Optional[int] = None,
 ) -> tuple[str, ...]:
     """Extract ordered, deduplicated signatures of visible semantic nodes in XML.
 
@@ -859,6 +917,7 @@ def extract_visible_node_signatures(
         root = ET.fromstring(xml_content)
     except ET.ParseError:
         return ()
+    _filter_xml_root_by_display(root, display_id)
 
     eff_screen: Optional[tuple[int, int]] = (
         screen_size if (screen_size and screen_size[0] > 0 and screen_size[1] > 0) else None
@@ -940,6 +999,7 @@ def find_clickable_ancestor_bounds(
     contains: bool = False,
     screen_w: Optional[int] = None,
     screen_h: Optional[int] = None,
+    display_id: Optional[int] = None,
 ) -> Optional[list[int]]:
     """Find the first matching node in XML that is itself clickable or sits inside a usable clickable ancestor."""
     if not xml_content or not xml_content.strip():
@@ -948,6 +1008,7 @@ def find_clickable_ancestor_bounds(
         root = ET.fromstring(xml_content)
     except ET.ParseError:
         return None
+    _filter_xml_root_by_display(root, display_id)
 
     def _matches(val: str, target: str) -> bool:
         return (target in val) if contains else (val == target)
@@ -992,17 +1053,35 @@ def find_clickable_ancestor_bounds(
     return _dfs(root, None)
 
 
-def cache_path_for(serial: str) -> Path:
+def cache_path_for(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Path:
     safe_serial = re.sub(r"[^A-Za-z0-9_.-]", "_", serial)
     cache_dir = Path(tempfile.gettempdir()) / "android-autopilot"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_dir / f"{safe_serial}-last-tree.json"
+    raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+    eff_session = normalize_session_name(raw_session)
+    eff_display = int(display_id or 0)
+    parts = [safe_serial]
+    if eff_session:
+        parts.append(eff_session)
+    if eff_display != 0:
+        parts.append(f"d{eff_display}")
+    return cache_dir / f"{'-'.join(parts)}-last-tree.json"
 
 
-def save_tree_cache(serial: str, elements: list[UiElement]) -> Path:
-    path = cache_path_for(serial)
+def save_tree_cache(
+    serial: str,
+    elements: list[UiElement],
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Path:
+    path = cache_path_for(serial, session=session, display_id=display_id)
     payload = {
         "serial": serial,
+        "display_id": int(display_id or 0),
         "count": len(elements),
         "elements": [asdict(e) for e in elements],
     }
@@ -1010,8 +1089,12 @@ def save_tree_cache(serial: str, elements: list[UiElement]) -> Path:
     return path
 
 
-def load_tree_cache(serial: str) -> list[UiElement]:
-    path = cache_path_for(serial)
+def load_tree_cache(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> list[UiElement]:
+    path = cache_path_for(serial, session=session, display_id=display_id)
     if not path.exists():
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1019,8 +1102,13 @@ def load_tree_cache(serial: str) -> list[UiElement]:
     return [UiElement(**{k: v for k, v in item.items() if k in valid_fields}) for item in raw.get("elements", [])]
 
 
-def find_cached_element(serial: str, index: int) -> Optional[UiElement]:
-    for elem in load_tree_cache(serial):
+def find_cached_element(
+    serial: str,
+    index: int,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[UiElement]:
+    for elem in load_tree_cache(serial, session=session, display_id=display_id):
         if elem.index == index:
             return elem
     return None

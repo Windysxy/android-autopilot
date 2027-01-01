@@ -23,6 +23,7 @@ from .actions import (
 )
 from .device import connect_u2, list_devices, resolve_serial, run_adb
 from .device_lock import DeviceLockTimeoutError
+from .entrypoint import normalize_session_name
 from .inspect import (
     format_notifications_text,
     format_state_summary,
@@ -38,7 +39,7 @@ SNAP_PRESETS: dict[str, tuple[int, int]] = {
 }
 
 AGENT_CHEAT_SHEET = """# Android Autopilot (aap) — Compact Agent Cheat Sheet
-Global: aap [-s SERIAL] [--json] [--slow] [--no-daemon] <cmd>
+Global: aap [-s SERIAL] [-S SESSION] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
   tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
   observe [-i|--all-nodes] [--preset agent|fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
@@ -52,10 +53,10 @@ Act:
   key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
 Wait, Record & Batch:
   wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG|--wait-stable) [--roi x,y,w,h] [--settle] [-o PATH]
-  record (start [-o MP4] [--max-size 540] [--fps 20]|stop|status|analyze MP4)
+  record (start [-o MP4] [--max-size 540] [--fps 20] [--annotate]|stop|status|analyze MP4)
   batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
 Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream]|stream|status [--check]|stop)
-Env: ANDROID_SERIAL, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720"""
+Env: ANDROID_SERIAL, AAP_SESSION, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720"""
 
 
 def _parse_optional_env_int(name: str) -> Optional[int]:
@@ -160,10 +161,17 @@ def _parse_roi_opt(raw: Optional[str]) -> Optional[tuple[float, float, float, fl
 
 
 class ContextState:
-    def __init__(self, serial: Optional[str], as_json: bool, timeout_scale: float = 1.0) -> None:
+    def __init__(
+        self,
+        serial: Optional[str],
+        as_json: bool,
+        timeout_scale: float = 1.0,
+        session: Optional[str] = None,
+    ) -> None:
         self.serial = serial
         self.as_json = as_json
         self.timeout_scale = max(0.5, float(timeout_scale))
+        self.session = normalize_session_name(session) or None
 
 
 class _AutopilotGroup(click.Group):
@@ -202,6 +210,13 @@ pass_state = click.make_pass_decorator(ContextState)
     help="Print a compact (<20-line) command cheat sheet for AI agent system prompts and exit.",
 )
 @click.option("-s", "--serial", envvar="ANDROID_SERIAL", default=None, help="Target ADB device serial.")
+@click.option(
+    "-S",
+    "--session",
+    envvar="AAP_SESSION",
+    default=None,
+    help="Isolated session name (alphanumeric/_/-, max 32 chars; isolates daemon socket, tree cache, and recording state).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
 @click.option(
     "--timeout-scale",
@@ -217,6 +232,7 @@ pass_state = click.make_pass_decorator(ContextState)
 def cli(
     ctx: click.Context,
     serial: Optional[str],
+    session: Optional[str],
     as_json: bool,
     timeout_scale: float,
     slow: bool,
@@ -224,7 +240,28 @@ def cli(
 ) -> None:
     """Android Autopilot (aap) — Fast, semantic-first Android debugging CLI for AI agents."""
     effective_scale = max(timeout_scale, 2.0) if slow else timeout_scale
-    ctx.obj = ContextState(serial=serial, as_json=as_json, timeout_scale=effective_scale)
+    norm_session = normalize_session_name(session) or None
+    prev_session_env = os.environ.get("AAP_SESSION")
+    if session is not None:
+        if norm_session:
+            os.environ["AAP_SESSION"] = norm_session
+        else:
+            os.environ.pop("AAP_SESSION", None)
+
+        def _restore_session_env() -> None:
+            if prev_session_env is None:
+                os.environ.pop("AAP_SESSION", None)
+            else:
+                os.environ["AAP_SESSION"] = prev_session_env
+
+        ctx.call_on_close(_restore_session_env)
+
+    ctx.obj = ContextState(
+        serial=serial,
+        as_json=as_json,
+        timeout_scale=effective_scale,
+        session=norm_session,
+    )
 
 
 @cli.command()
@@ -1363,14 +1400,17 @@ def daemon_start(
         except Exception:
             stream_serial = None
 
-    res = start_daemon(
-        idle_timeout=idle_timeout,
-        foreground=foreground,
-        stream=stream,
-        stream_serial=stream_serial,
-        stream_max_size=stream_max_size,
-        stream_fps=stream_fps,
-    )
+    start_kw: dict[str, Any] = {
+        "idle_timeout": idle_timeout,
+        "foreground": foreground,
+        "stream": stream,
+        "stream_serial": stream_serial,
+        "stream_max_size": stream_max_size,
+        "stream_fps": stream_fps,
+    }
+    if state.session:
+        start_kw["session"] = state.session
+    res = start_daemon(**start_kw)
     stream_res = res.get("stream")
     stream_failed = isinstance(stream_res, dict) and not stream_res.get("ok", True)
     if stream_failed:
@@ -1400,7 +1440,7 @@ def daemon_stop(state: ContextState) -> None:
     """Stop the local background daemon (and automatically restore any recorded system IME)."""
     from .daemon import stop_daemon
 
-    res = stop_daemon()
+    res = stop_daemon(session=state.session) if state.session else stop_daemon()
     msg = f"Daemon stopped (socket={res['socket']})" if res["stopped"] else f"Daemon was not running (socket={res['socket']})"
     _emit(res, state.as_json, msg)
 
@@ -1412,14 +1452,21 @@ def daemon_status_cmd(state: ContextState, check: bool) -> None:
     """Check whether the local background daemon is running."""
     from .daemon import daemon_status
 
-    res = daemon_status()
+    res = daemon_status(session=state.session) if state.session else daemon_status()
     if state.as_json:
         _emit(res, True)
     elif res["running"]:
         cached = ", ".join(res.get("cached_devices") or []) or "(none)"
         streams = res.get("streams") or {}
         recordings = res.get("recordings") or {}
-        stream_s = ", ".join(f"{k}({v.get('backend', '?')})" for k, v in streams.items()) or "(none)"
+
+        def _fmt_stream(k: str, v: dict[str, Any]) -> str:
+            backend = v.get("backend", "?")
+            if "control_ready" in v:
+                return f"{k}({backend}, control_ready={v['control_ready']})"
+            return f"{k}({backend})"
+
+        stream_s = ", ".join(_fmt_stream(k, v) for k, v in streams.items()) or "(none)"
         rec_s = ", ".join(recordings.keys()) or "(none)"
         click.echo(
             f"Daemon RUNNING (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
@@ -1445,7 +1492,7 @@ def daemon_stream_start(state: ContextState, max_size: int, fps: int) -> None:
     """Start a background video stream for the target device inside the running daemon."""
     from .daemon import is_daemon_running, send_daemon_request
 
-    if not is_daemon_running():
+    if not (is_daemon_running(session=state.session) if state.session else is_daemon_running()):
         payload = {
             "ok": False,
             "error_code": "daemon_not_running",
@@ -1454,7 +1501,10 @@ def daemon_stream_start(state: ContextState, max_size: int, fps: int) -> None:
         _emit(payload, state.as_json, f"Error: {payload['error']}")
         sys.exit(1)
     serial = state.serial or resolve_serial(None)
-    res = send_daemon_request({"action": "stream_start", "serial": serial, "max_size": max_size, "fps": fps}, timeout=15.0)
+    req_kw: dict[str, Any] = {"timeout": 15.0}
+    if state.session:
+        req_kw["session"] = state.session
+    res = send_daemon_request({"action": "stream_start", "serial": serial, "max_size": max_size, "fps": fps}, **req_kw)
     if not res.get("ok"):
         _emit(res, state.as_json, f"Error: {res.get('error', 'Failed to start stream')}")
         sys.exit(1)
@@ -1468,7 +1518,7 @@ def daemon_stream_stop(state: ContextState, stop_all_flag: bool) -> None:
     """Stop the background video stream for the target device (or `--all`)."""
     from .daemon import is_daemon_running, send_daemon_request
 
-    if not is_daemon_running():
+    if not (is_daemon_running(session=state.session) if state.session else is_daemon_running()):
         payload = {"ok": True, "stopped": False, "running": False}
         _emit(payload, state.as_json, "Daemon is not running.")
         return
@@ -1478,7 +1528,10 @@ def daemon_stream_stop(state: ContextState, stop_all_flag: bool) -> None:
             serial = resolve_serial(None)
         except Exception:
             stop_all_flag = True
-    res = send_daemon_request({"action": "stream_stop", "serial": serial, "all": stop_all_flag}, timeout=10.0)
+    req_kw: dict[str, Any] = {"timeout": 10.0}
+    if state.session:
+        req_kw["session"] = state.session
+    res = send_daemon_request({"action": "stream_stop", "serial": serial, "all": stop_all_flag}, **req_kw)
     msg = "Stopped all streams" if res.get("stopped_all") else f"Stream stop ({serial}): stopped={res.get('stopped')}"
     _emit(res, state.as_json, msg)
 
@@ -1489,19 +1542,23 @@ def daemon_stream_status(state: ContextState) -> None:
     """Show active background video streams inside the running daemon."""
     from .daemon import is_daemon_running, send_daemon_request
 
-    if not is_daemon_running():
+    if not (is_daemon_running(session=state.session) if state.session else is_daemon_running()):
         payload = {"ok": True, "running": False, "count": 0, "streams": {}}
         _emit(payload, state.as_json, "Daemon is not running (no active streams).")
         return
-    res = send_daemon_request({"action": "stream_status", "serial": state.serial}, timeout=5.0)
+    req_kw: dict[str, Any] = {"timeout": 5.0}
+    if state.session:
+        req_kw["session"] = state.session
+    res = send_daemon_request({"action": "stream_status", "serial": state.serial}, **req_kw)
     if state.as_json:
         _emit(res, True)
         return
     if state.serial:
         st = res.get("stream")
         if st:
+            ctrl_note = f" control_ready={st['control_ready']}" if "control_ready" in st else ""
             click.echo(
-                f"Stream {st['serial']}: running={st['running']} backend={st['backend']} "
+                f"Stream {st['serial']}: running={st['running']} backend={st['backend']}{ctrl_note} "
                 f"degraded={st['degraded']} frames={st['frames_received']} {st['max_size']}px@{st['fps']}fps"
             )
         else:
@@ -1512,8 +1569,9 @@ def daemon_stream_status(state: ContextState) -> None:
             click.echo("No active streams.")
         else:
             for s, st in streams.items():
+                ctrl_note = f" control_ready={st['control_ready']}" if "control_ready" in st else ""
                 click.echo(
-                    f"Stream {s}: running={st['running']} backend={st['backend']} "
+                    f"Stream {s}: running={st['running']} backend={st['backend']}{ctrl_note} "
                     f"degraded={st['degraded']} frames={st['frames_received']} {st['max_size']}px@{st['fps']}fps"
                 )
 
@@ -1523,11 +1581,31 @@ def record() -> None:
     """Record MP4 screen video (zero-extra-load stream tee or scrcpy fallback) and run 0-Token temporal anomaly analysis."""
 
 
+def _format_record_stop_text(res: dict[str, Any]) -> str:
+    summary_note = ""
+    if res.get("analysis"):
+        a = res["analysis"]
+        summary_note += (
+            f" | frames={a['frames_analyzed']} transitions={a['transitions_count']} "
+            f"flash={a['flash_count']} black={a['black_frame_count']} white={a['white_frame_count']}"
+        )
+    if res.get("annotated") and isinstance(res.get("annotation"), dict):
+        ann = res["annotation"]
+        ann_frames = ann.get("frames_annotated", ann.get("annotated_frames", 0))
+        ann_ms = ann.get("elapsed_ms", 0)
+        summary_note += f" | annotated_frames={ann_frames} ({ann_ms} ms)"
+    return (
+        f"Recording stopped [{res['mode']}]: {res['path']} "
+        f"({res['bytes']} bytes, {res['duration_ms']} ms{summary_note})"
+    )
+
+
 @record.command(name="start")
 @click.option("--out", "-o", "output_path", default=None, help="Output MP4 file path (defaults to temp MP4).")
 @click.option("--max-size", type=int, default=540, show_default=True, help="Max video width/dimension in pixels.")
 @click.option("--fps", type=int, default=20, show_default=True, help="Recording target FPS.")
 @click.option("--analyze/--no-analyze", default=True, show_default=True, help="Run 48x48 temporal anomaly analysis (flash/black/white/transitions).")
+@click.option("--annotate/--no-annotate", default=False, show_default=True, help="Burn action overlays & temporal anomaly badges onto MP4 on stop.")
 @pass_state
 def record_start(
     state: ContextState,
@@ -1535,6 +1613,7 @@ def record_start(
     max_size: int,
     fps: int,
     analyze: bool,
+    annotate: bool,
 ) -> None:
     """Start recording the device screen to MP4."""
     from .stream import get_record_manager
@@ -1546,35 +1625,45 @@ def record_start(
         max_size=max_size,
         fps=fps,
         analyze=analyze,
+        annotate=annotate,
     )
-    _emit(res, state.as_json, f"Recording started [{res['mode']}] -> {res['path']}")
+    ann_note = " (annotate=on)" if res.get("annotate") else ""
+    _emit(res, state.as_json, f"Recording started [{res['mode']}] -> {res['path']}{ann_note}")
 
 
 @record.command(name="stop")
 @click.option("--analyze/--no-analyze", default=None, help="Override whether to run temporal anomaly analysis on stop.")
+@click.option("--annotate/--no-annotate", default=None, help="Override whether to burn action/anomaly overlays onto MP4 on stop.")
 @pass_state
-def record_stop(state: ContextState, analyze: Optional[bool]) -> None:
+def record_stop(state: ContextState, analyze: Optional[bool], annotate: Optional[bool]) -> None:
     """Stop active recording, finalize MP4, and optionally return 0-Token temporal anomaly analysis."""
+    from .daemon import is_in_daemon_exec, set_deferred_annotation_job
     from .stream import get_record_manager
 
     serial = resolve_serial(state.serial)
-    res = get_record_manager().stop_recording(serial, analyze=analyze)
+    rec_mgr = get_record_manager()
+
+    if is_in_daemon_exec() and hasattr(rec_mgr, "stop_recording_split"):
+        res, annotation_job = rec_mgr.stop_recording_split(serial, analyze=analyze, annotate=annotate)
+        if annotation_job is not None:
+            set_deferred_annotation_job(
+                annotation_job,
+                res,
+                as_json=state.as_json,
+                formatter=_format_record_stop_text,
+            )
+            return
+    elif annotate is not None:
+        res = rec_mgr.stop_recording(serial, analyze=analyze, annotate=annotate)
+    else:
+        res = rec_mgr.stop_recording(serial, analyze=analyze)
+
     if state.as_json:
         _emit(res, True)
     elif not res.get("ok"):
         click.echo(f"Error: {res.get('error', 'No active recording')}", err=True)
     else:
-        summary_note = ""
-        if res.get("analysis"):
-            a = res["analysis"]
-            summary_note = (
-                f" | frames={a['frames_analyzed']} transitions={a['transitions_count']} "
-                f"flash={a['flash_count']} black={a['black_frame_count']} white={a['white_frame_count']}"
-            )
-        click.echo(
-            f"Recording stopped [{res['mode']}]: {res['path']} "
-            f"({res['bytes']} bytes, {res['duration_ms']} ms{summary_note})"
-        )
+        click.echo(_format_record_stop_text(res))
     if not res.get("ok"):
         sys.exit(1)
 

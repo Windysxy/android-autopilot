@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "android-autopilot"
-version = "0.4.0"
+version = "0.5.0"
 description = "Fast, semantic-first Android UI automation & debugging CLI + Agent Skills designed for AI coding agents."
 readme = "README.md"
 license = "MIT"
@@ -37,7 +37,7 @@ classifiers = [
 ]
 dependencies = [
     "click>=8.1.7",
-    "uiautomator2>=3.2.0",
+    "uiautomator2>=3.2.0,<3.17.0",
     "Pillow>=10.0.0",
 ]
 
@@ -58,8 +58,14 @@ aap = "android_autopilot.entrypoint:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/android_autopilot"]
+artifacts = [
+    "src/android_autopilot/assets/*",
+]
 
 [tool.hatch.build.targets.sdist]
+artifacts = [
+    "src/android_autopilot/assets/*",
+]
 include = [
     "/src",
     "/tests",

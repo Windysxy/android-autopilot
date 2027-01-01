@@ -49,6 +49,12 @@ def lock_file_path(serial: str) -> Path:
     return lock_dir / f"{_safe_serial(serial)}.lock"
 
 
+def clipboard_lock_file_path(serial: str) -> Path:
+    lock_dir = Path(tempfile.gettempdir()) / "android-autopilot-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"{_safe_serial(serial)}-clipboard.lock"
+
+
 def get_default_lock_timeout() -> float:
     raw = (os.environ.get("AAP_LOCK_TIMEOUT") or "").strip()
     if not raw:
@@ -67,6 +73,14 @@ def _thread_counts() -> dict[str, int]:
     if counts is None:
         counts = {}
         _THREAD_LOCAL.counts = counts
+    return counts
+
+
+def _thread_clipboard_counts() -> dict[str, int]:
+    counts = getattr(_THREAD_LOCAL, "clipboard_counts", None)
+    if counts is None:
+        counts = {}
+        _THREAD_LOCAL.clipboard_counts = counts
     return counts
 
 
@@ -146,6 +160,96 @@ def device_write_lock(serial: Optional[str], timeout: Optional[float] = None) ->
         fallback = _get_fallback_lock(key)
         if not fallback.acquire(timeout=eff_timeout):
             raise DeviceLockTimeoutError(serial, eff_timeout)
+        counts[key] = 1
+        try:
+            yield
+        finally:
+            counts[key] -= 1
+            if counts[key] <= 0:
+                counts.pop(key, None)
+            fallback.release()
+
+
+@contextlib.contextmanager
+def device_clipboard_lock(serial: Optional[str], timeout_s: float = 3.0) -> Iterator[None]:
+    """Acquire a cross-process, same-thread re-entrant clipboard mutex for a single device.
+
+    Serializes Android device clipboard writes/pastes (`set_clipboard_paste` and delayed
+    clipboard restore timers) across concurrent sessions (`-S w1`, `-S w2`) so workers
+    never overwrite each other's clipboard contents mid-paste.
+    """
+    if not serial:
+        yield
+        return
+
+    key = _safe_serial(serial)
+    counts = _thread_clipboard_counts()
+    if counts.get(key, 0) > 0:
+        counts[key] += 1
+        try:
+            yield
+        finally:
+            counts[key] -= 1
+            if counts[key] <= 0:
+                counts.pop(key, None)
+        return
+
+    eff_timeout = max(0.0, float(timeout_s))
+    deadline = time.perf_counter() + eff_timeout
+
+    if fcntl is not None:
+        path = clipboard_lock_file_path(serial)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise DeviceLockTimeoutError(
+                            serial,
+                            eff_timeout,
+                            message=(
+                                f"Device {serial!r} clipboard is busy "
+                                f"(could not acquire clipboard lock within {eff_timeout:.2f}s)."
+                            ),
+                        ) from None
+                    time.sleep(min(_POLL_INTERVAL_SEC, remaining))
+
+            counts[key] = 1
+            try:
+                yield
+            finally:
+                counts[key] -= 1
+                if counts[key] <= 0:
+                    counts.pop(key, None)
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    else:  # pragma: no cover - non-POSIX fallback
+        fallback = _get_fallback_lock(f"clipboard:{key}")
+        if not fallback.acquire(timeout=eff_timeout):
+            raise DeviceLockTimeoutError(
+                serial,
+                eff_timeout,
+                message=(
+                    f"Device {serial!r} clipboard is busy "
+                    f"(could not acquire clipboard lock within {eff_timeout:.2f}s)."
+                ),
+            )
         counts[key] = 1
         try:
             yield

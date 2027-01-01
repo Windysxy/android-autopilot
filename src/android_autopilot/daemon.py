@@ -13,22 +13,64 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+from .entrypoint import normalize_session_name
 
 DEFAULT_IDLE_TIMEOUT = 1800  # 30 minutes
 _EXCLUDED_ENV_KEYS = frozenset({"AAP_DAEMON_SOCKET", "AAP_NO_DAEMON"})
+_DEFERRED_LOCAL = threading.local()
 
 
-def default_socket_path() -> str:
+def is_in_daemon_exec() -> bool:
+    return bool(getattr(_DEFERRED_LOCAL, "in_daemon_exec", False))
+
+
+def set_deferred_annotation_job(
+    job: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    as_json: bool = False,
+    formatter: Optional[Callable[[dict[str, Any]], str]] = None,
+) -> None:
+    """Register an offline annotation job to run AFTER `exec_lock` is released."""
+    _DEFERRED_LOCAL.deferred_annotation = {
+        "job": job,
+        "payload": payload,
+        "as_json": bool(as_json),
+        "formatter": formatter,
+    }
+
+
+def _consume_deferred_annotation_job() -> Optional[dict[str, Any]]:
+    val = getattr(_DEFERRED_LOCAL, "deferred_annotation", None)
+    _DEFERRED_LOCAL.deferred_annotation = None
+    return val
+
+
+def daemon_socket_path(session: Optional[str] = None) -> str:
     env_path = os.environ.get("AAP_DAEMON_SOCKET")
     if env_path:
         return env_path
     uid = os.getuid() if hasattr(os, "getuid") else 0
+    raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+    norm = normalize_session_name(raw_session)
+    if norm:
+        return str(Path(tempfile.gettempdir()) / f"android-autopilot-daemon-{uid}-{norm}.sock")
     return str(Path(tempfile.gettempdir()) / f"android-autopilot-daemon-{uid}.sock")
+
+
+def default_socket_path(session: Optional[str] = None) -> str:
+    return daemon_socket_path(session=session)
 
 
 def _pid_path(socket_path: str) -> str:
     return f"{socket_path}.pid"
+
+
+def daemon_pid_path(session: Optional[str] = None, socket_path: Optional[str] = None) -> str:
+    path = socket_path or daemon_socket_path(session=session)
+    return _pid_path(path)
 
 
 def _recv_json_line(conn: socket.socket) -> dict[str, Any]:
@@ -52,10 +94,11 @@ def send_daemon_request(
     payload: dict[str, Any],
     socket_path: Optional[str] = None,
     timeout: float = 120.0,
+    session: Optional[str] = None,
 ) -> dict[str, Any]:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("Unix domain sockets are not supported on this platform.")
-    path = socket_path or default_socket_path()
+    path = socket_path or daemon_socket_path(session=session)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(path)
@@ -64,8 +107,8 @@ def send_daemon_request(
         return _recv_json_line(sock)
 
 
-def is_daemon_running(socket_path: Optional[str] = None) -> bool:
-    path = socket_path or default_socket_path()
+def is_daemon_running(socket_path: Optional[str] = None, session: Optional[str] = None) -> bool:
+    path = socket_path or daemon_socket_path(session=session)
     if not os.path.exists(path):
         return False
     try:
@@ -75,13 +118,13 @@ def is_daemon_running(socket_path: Optional[str] = None) -> bool:
         return False
 
 
-def daemon_status(socket_path: Optional[str] = None) -> dict[str, Any]:
-    path = socket_path or default_socket_path()
+def daemon_status(socket_path: Optional[str] = None, session: Optional[str] = None) -> dict[str, Any]:
+    path = socket_path or daemon_socket_path(session=session)
     if not os.path.exists(path):
         return {"ok": True, "running": False, "socket": path}
     try:
         res = send_daemon_request({"action": "ping"}, socket_path=path, timeout=2.0)
-        return {
+        st: dict[str, Any] = {
             "ok": True,
             "running": bool(res.get("ok")),
             "socket": path,
@@ -93,12 +136,15 @@ def daemon_status(socket_path: Optional[str] = None) -> dict[str, Any]:
             "streams": res.get("streams", {}),
             "recordings": res.get("recordings", {}),
         }
+        if res.get("session"):
+            st["session"] = res["session"]
+        return st
     except Exception as exc:
         return {"ok": True, "running": False, "socket": path, "stale_error": str(exc)}
 
 
-def stop_daemon(socket_path: Optional[str] = None) -> dict[str, Any]:
-    path = socket_path or default_socket_path()
+def stop_daemon(socket_path: Optional[str] = None, session: Optional[str] = None) -> dict[str, Any]:
+    path = socket_path or daemon_socket_path(session=session)
     pid_file = _pid_path(path)
     stopped = False
 
@@ -141,11 +187,13 @@ def start_daemon(
     stream_serial: Optional[str] = None,
     stream_max_size: int = 540,
     stream_fps: int = 15,
+    session: Optional[str] = None,
 ) -> dict[str, Any]:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("`aap daemon` requires Unix domain sockets (macOS/Linux). Use `aap batch` on Windows.")
 
-    path = socket_path or default_socket_path()
+    eff_session = normalize_session_name(session if session is not None else os.environ.get("AAP_SESSION", ""))
+    path = socket_path or daemon_socket_path(session=session)
     if is_daemon_running(path):
         stream_res: Optional[dict[str, Any]] = None
         if stream:
@@ -173,6 +221,7 @@ def start_daemon(
             stream_serial=stream_serial,
             stream_max_size=stream_max_size,
             stream_fps=stream_fps,
+            session=eff_session or None,
         )
         return {"ok": True, "running": False, "socket": path}
 
@@ -192,6 +241,8 @@ def start_daemon(
         "--idle-timeout",
         str(idle_timeout),
     ]
+    if eff_session:
+        cmd.extend(["--session", eff_session])
     if stream:
         cmd.extend(["--stream", "--stream-max-size", str(stream_max_size), "--stream-fps", str(stream_fps)])
         if stream_serial:
@@ -230,6 +281,7 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
 
     managed_keys: set[str] = {k for k in os.environ if _is_forwarded_env_key(k)}
     managed_keys.update(k for k in env_overrides if _is_forwarded_env_key(k))
+    managed_keys.add("AAP_SESSION")
 
     saved_env: dict[str, Optional[str]] = {}
     for k in managed_keys:
@@ -292,6 +344,62 @@ def _execute_cli_argv(argv: list[str], env_overrides: dict[str, Optional[str]], 
     }
 
 
+def _finalize_deferred_annotation(deferred: dict[str, Any], resp: dict[str, Any]) -> dict[str, Any]:
+    from .annotator import annotate_recording
+
+    job = deferred["job"]
+    payload = dict(deferred["payload"])
+    as_json = bool(deferred.get("as_json"))
+    formatter = deferred.get("formatter")
+    try:
+        ann_res = annotate_recording(**job)
+    except Exception as exc:
+        ann_res = {
+            "ok": False,
+            "error": str(exc),
+            "raw_path": job.get("raw_mp4"),
+            "path": job.get("raw_mp4"),
+        }
+    payload["annotation"] = ann_res
+    payload["annotated"] = bool(ann_res.get("ok"))
+    if ann_res.get("ok") and isinstance(ann_res.get("bytes"), int):
+        payload["bytes"] = ann_res["bytes"]
+
+    if as_json:
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    elif callable(formatter):
+        rendered = str(formatter(payload)) + "\n"
+    else:
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    merged = dict(resp)
+    merged["stdout"] = (resp.get("stdout") or "") + rendered
+    merged["ok"] = bool(payload.get("ok", True)) and merged.get("exit_code", 0) == 0
+    return merged
+
+
+def execute_daemon_exec(
+    argv: list[str],
+    env_overrides: dict[str, Optional[str]],
+    cwd: Optional[str],
+    exec_lock: threading.Lock,
+) -> dict[str, Any]:
+    """Run a CLI request under `exec_lock`, then run any deferred offline annotation OUTSIDE `exec_lock`."""
+    deferred: Optional[dict[str, Any]] = None
+    with exec_lock:
+        _DEFERRED_LOCAL.in_daemon_exec = True
+        _DEFERRED_LOCAL.deferred_annotation = None
+        try:
+            resp = _execute_cli_argv(argv=argv, env_overrides=env_overrides, cwd=cwd)
+        finally:
+            deferred = _consume_deferred_annotation_job()
+            _DEFERRED_LOCAL.in_daemon_exec = False
+
+    if deferred is not None:
+        resp = _finalize_deferred_annotation(deferred, resp)
+    return resp
+
+
 def serve_daemon(
     socket_path: Optional[str] = None,
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
@@ -300,11 +408,20 @@ def serve_daemon(
     stream_serial: Optional[str] = None,
     stream_max_size: int = 540,
     stream_fps: int = 15,
+    session: Optional[str] = None,
 ) -> None:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("Unix domain sockets are not supported on this platform.")
 
-    path = socket_path or default_socket_path()
+    eff_session = normalize_session_name(session if session is not None else os.environ.get("AAP_SESSION", ""))
+    prev_session_env = os.environ.get("AAP_SESSION")
+    if session is not None:
+        if eff_session:
+            os.environ["AAP_SESSION"] = eff_session
+        else:
+            os.environ.pop("AAP_SESSION", None)
+
+    path = socket_path or daemon_socket_path(session=session)
     pid_file = _pid_path(path)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if os.path.exists(path):
@@ -336,8 +453,8 @@ def serve_daemon(
     Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
 
     started_at = time.monotonic()
-    last_active = started_at
-    requests_served = 0
+    state_lock = threading.Lock()
+    state = {"last_active": started_at, "requests_served": 0}
     stop_event = threading.Event()
     exec_lock = threading.Lock()
 
@@ -348,37 +465,78 @@ def serve_daemon(
         signal.signal(signal.SIGTERM, _handle_sigterm)
         signal.signal(signal.SIGINT, _handle_sigterm)
 
+    def _handle_exec_connection(client_conn: socket.socket, req_obj: dict[str, Any]) -> None:
+        with client_conn:
+            try:
+                resp = execute_daemon_exec(
+                    argv=list(req_obj.get("argv") or []),
+                    env_overrides=dict(req_obj.get("env") or {}),
+                    cwd=req_obj.get("cwd"),
+                    exec_lock=exec_lock,
+                )
+            except Exception as exc:
+                resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Daemon exec error: {exc}\n"}
+            with state_lock:
+                state["last_active"] = time.monotonic()
+            try:
+                client_conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
     try:
         while not stop_event.is_set():
-            if idle_timeout > 0 and (time.monotonic() - last_active) >= idle_timeout:
+            with state_lock:
+                idle_elapsed = time.monotonic() - state["last_active"]
+            if idle_timeout > 0 and idle_elapsed >= idle_timeout:
                 break
             readable, _, _ = select.select([server], [], [], 0.5)
             if not readable:
                 continue
             conn, _ = server.accept()
-            with conn:
-                conn.settimeout(30.0)
-                try:
-                    req = _recv_json_line(conn)
-                except Exception as exc:
+            conn.settimeout(30.0)
+            try:
+                req = _recv_json_line(conn)
+            except Exception as exc:
+                with conn:
                     resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Daemon protocol error: {exc}\n"}
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-                    continue
+                    try:
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+                continue
 
-                last_active = time.monotonic()
-                action = req.get("action")
+            with state_lock:
+                state["last_active"] = time.monotonic()
+            action = req.get("action")
 
+            if action == "exec":
+                with state_lock:
+                    state["requests_served"] += 1
+                worker = threading.Thread(
+                    target=_handle_exec_connection,
+                    args=(conn, req),
+                    name="aap-daemon-exec",
+                    daemon=True,
+                )
+                worker.start()
+                continue
+
+            with conn:
                 if action == "ping":
+                    with state_lock:
+                        served = state["requests_served"]
                     resp = {
                         "ok": True,
                         "pid": os.getpid(),
                         "uptime_sec": round(time.monotonic() - started_at, 1),
                         "idle_timeout_sec": idle_timeout,
-                        "requests_served": requests_served,
+                        "requests_served": served,
                         "cached_devices": device.cached_u2_serials(),
                         "streams": stream_mgr.status().get("streams", {}),
                         "recordings": record_mgr.status().get("recordings", {}),
                     }
+                    if eff_session:
+                        resp["session"] = eff_session
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 elif action == "stream_start":
                     try:
@@ -412,19 +570,15 @@ def serve_daemon(
                     resp = {"ok": True, "pid": os.getpid()}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     stop_event.set()
-                elif action == "exec":
-                    requests_served += 1
-                    with exec_lock:
-                        resp = _execute_cli_argv(
-                            argv=list(req.get("argv") or []),
-                            env_overrides=dict(req.get("env") or {}),
-                            cwd=req.get("cwd"),
-                        )
-                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 else:
                     resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Unknown daemon action: {action}\n"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
     finally:
+        if session is not None:
+            if prev_session_env is None:
+                os.environ.pop("AAP_SESSION", None)
+            else:
+                os.environ["AAP_SESSION"] = prev_session_env
         try:
             record_mgr.stop_all()
         except Exception:
@@ -450,20 +604,23 @@ def _cli_entry() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="android-autopilot Unix socket daemon")
-    parser.add_argument("--socket", default=default_socket_path())
+    parser.add_argument("--socket", default=None)
+    parser.add_argument("--session", default=None)
     parser.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT)
     parser.add_argument("--stream", action="store_true", default=False)
     parser.add_argument("--stream-serial", default=None)
     parser.add_argument("--stream-max-size", type=int, default=540)
     parser.add_argument("--stream-fps", type=int, default=15)
     args = parser.parse_args()
+    sock_path = args.socket or daemon_socket_path(session=args.session)
     serve_daemon(
-        socket_path=args.socket,
+        socket_path=sock_path,
         idle_timeout=args.idle_timeout,
         stream=args.stream,
         stream_serial=args.stream_serial,
         stream_max_size=args.stream_max_size,
         stream_fps=args.stream_fps,
+        session=args.session,
     )
 
 

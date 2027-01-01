@@ -297,6 +297,75 @@ def _adb_swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int
     _check_input_result(serial, res)
 
 
+def _resolve_phys_screen_size(
+    serial: str,
+    d: Optional["u2.Device"] = None,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> tuple[int, int]:
+    if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+        return (int(screen_size[0]), int(screen_size[1]))
+    cached = get_cached_window_size(serial, d)
+    if cached and cached[0] > 0 and cached[1] > 0:
+        return cached
+    try:
+        from .inspect import get_screen_size
+
+        sz = get_screen_size(serial, d=d)
+        if sz and sz[0] > 0 and sz[1] > 0:
+            return sz
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _fast_tap(
+    serial: str,
+    x: int,
+    y: int,
+    *,
+    long_press: bool = False,
+    screen_size: Optional[tuple[int, int]] = None,
+    d: Optional["u2.Device"] = None,
+) -> tuple[bool, str]:
+    """Dispatch tap via persistent `ScrcpyController` when alive (~1-5ms), else `_adb_tap`."""
+    try:
+        from .stream import get_stream_manager
+
+        ctrl = get_stream_manager().get_controller(serial)
+    except Exception:
+        ctrl = None
+
+    if ctrl is not None and ctrl.is_alive:
+        phys_w, phys_h = _resolve_phys_screen_size(serial, d=d, screen_size=screen_size)
+        if phys_w <= 0 or phys_h <= 0:
+            phys_w, phys_h = ctrl.video_size
+        try:
+            ok = (
+                ctrl.long_press(x, y, phys_w, phys_h)
+                if long_press
+                else ctrl.tap(x, y, phys_w, phys_h)
+            )
+            if ok:
+                return (True, "scrcpy_control")
+        except Exception:
+            pass
+
+    _adb_tap(serial, x, y, long_press=long_press)
+    return (True, "adb_input")
+
+
+def _emit_action_telemetry(serial: Optional[str], event: dict[str, Any]) -> None:
+    """Safely record action telemetry onto any active `--annotate` recording session."""
+    if not serial:
+        return
+    try:
+        from .stream import get_record_manager
+
+        get_record_manager().record_action_event(serial, event)
+    except Exception:
+        pass
+
+
 def _read_selector_info(sel: Any) -> Optional[dict[str, Any]]:
     try:
         # Check `exists` first (~25ms) so missing selectors don't trigger u2's ~1s implicit wait on `.info`
@@ -809,7 +878,7 @@ def perform_click(
                         )
                 except Exception:
                     pass
-                return {
+                fg_blocked = {
                     "ok": False,
                     "blocked": True,
                     "error_code": "guard_fg_app_changed",
@@ -826,6 +895,20 @@ def perform_click(
                     "frame_id": fresh_frame_id,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                 }
+                _emit_action_telemetry(
+                    serial,
+                    {
+                        "cmd": "click",
+                        "status": "guard_fg_app_changed",
+                        "error_code": "guard_fg_app_changed",
+                        "blocked": True,
+                        "xy": list(xy) if xy is not None else None,
+                        "point": list(xy) if xy is not None else None,
+                        "index": index,
+                        "label": label or text or desc or resource_id or "",
+                    },
+                )
+                return fg_blocked
 
         def _finalize_result(res: dict[str, Any], guard_info: Optional[dict[str, Any]]) -> dict[str, Any]:
             invalidate_fg_app(serial)
@@ -867,13 +950,41 @@ def perform_click(
                     t_action_start=t0,
                 )
                 if not passed:
+                    _emit_action_telemetry(
+                        serial,
+                        {
+                            "cmd": "click",
+                            "status": g_payload.get("error_code", "guard_roi_changed"),
+                            "error_code": g_payload.get("error_code", "guard_roi_changed"),
+                            "blocked": True,
+                            "xy": [x, y],
+                            "point": [x, y],
+                            "guard_roi": g_payload.get("roi_box"),
+                            "index": None,
+                            "label": "",
+                        },
+                    )
                     return g_payload
                 guard_info = g_payload
-            _adb_tap(serial, x, y, long_press=long_press)
+            _, backend = _fast_tap(serial, x, y, long_press=long_press, d=d)
+            _emit_action_telemetry(
+                serial,
+                {
+                    "cmd": "click",
+                    "status": "ok",
+                    "xy": [x, y],
+                    "point": [x, y],
+                    "guard_roi": guard_info.get("roi_box") if guard_info else None,
+                    "index": None,
+                    "label": "",
+                    "input_backend": backend,
+                },
+            )
             return _finalize_result(
                 {
                     "ok": True,
                     "method": "xy",
+                    "input_backend": backend,
                     "target": [x, y],
                     "long_press": long_press,
                 },
@@ -904,13 +1015,43 @@ def perform_click(
                     t_action_start=t0,
                 )
                 if not passed:
+                    _emit_action_telemetry(
+                        serial,
+                        {
+                            "cmd": "click",
+                            "status": g_payload.get("error_code", "guard_roi_changed"),
+                            "error_code": g_payload.get("error_code", "guard_roi_changed"),
+                            "blocked": True,
+                            "xy": [cx, cy],
+                            "point": [cx, cy],
+                            "bounds": list(elem.bounds),
+                            "guard_roi": g_payload.get("roi_box"),
+                            "index": index,
+                            "label": elem.display_label(),
+                        },
+                    )
                     return g_payload
                 guard_info = g_payload
-            _adb_tap(serial, cx, cy, long_press=long_press)
+            _, backend = _fast_tap(serial, cx, cy, long_press=long_press, d=d)
+            _emit_action_telemetry(
+                serial,
+                {
+                    "cmd": "click",
+                    "status": "ok",
+                    "xy": [cx, cy],
+                    "point": [cx, cy],
+                    "bounds": list(elem.bounds),
+                    "guard_roi": guard_info.get("roi_box") if guard_info else None,
+                    "index": index,
+                    "label": elem.display_label(),
+                    "input_backend": backend,
+                },
+            )
             return _finalize_result(
                 {
                     "ok": True,
                     "method": "index",
+                    "input_backend": backend,
                     "index": index,
                     "label": elem.display_label(),
                     "target": [cx, cy],
@@ -965,6 +1106,9 @@ def perform_click(
                 initial_rect=initial_rect,
             )
 
+        target_bounds = list(initial_rect) if initial_rect is not None else None
+        target_label = label or text or desc or resource_id or ""
+
         guard_info = None
         if guard_enabled:
             passed, g_payload = _evaluate_click_guard(
@@ -982,20 +1126,52 @@ def perform_click(
                 t_action_start=t0,
             )
             if not passed:
+                _emit_action_telemetry(
+                    serial,
+                    {
+                        "cmd": "click",
+                        "status": g_payload.get("error_code", "guard_roi_changed"),
+                        "error_code": g_payload.get("error_code", "guard_roi_changed"),
+                        "blocked": True,
+                        "xy": [cx, cy],
+                        "point": [cx, cy],
+                        "bounds": target_bounds,
+                        "guard_roi": g_payload.get("roi_box"),
+                        "index": None,
+                        "label": target_label,
+                    },
+                )
                 return g_payload
             guard_info = g_payload
 
+        backend = "adb_input"
         if cx > 0 or cy > 0:
-            _adb_tap(serial, cx, cy, long_press=long_press)
+            _, backend = _fast_tap(serial, cx, cy, long_press=long_press, screen_size=win_size, d=d)
         elif sel is not None:
+            backend = "u2_selector"
             if long_press:
                 sel.long_click()
             else:
                 sel.click()
+        _emit_action_telemetry(
+            serial,
+            {
+                "cmd": "click",
+                "status": "ok",
+                "xy": [cx, cy],
+                "point": [cx, cy],
+                "bounds": target_bounds,
+                "guard_roi": guard_info.get("roi_box") if guard_info else None,
+                "index": None,
+                "label": target_label,
+                "input_backend": backend,
+            },
+        )
         return _finalize_result(
             {
                 "ok": True,
                 "method": "selector" if sel is not None else "clickable_ancestor",
+                "input_backend": backend,
                 "selector": {
                     "text": text,
                     "desc": desc,
@@ -1103,16 +1279,35 @@ def _perform_type_locked(
     ime_restored: Optional[str] = None
     used_ascii_fast_path = False
     used_a11y_set_text = False
+    used_scrcpy_clipboard = False
+    type_method = "adb_keyboard"
+    clip_ack_ms: Optional[float] = None
+
+    try:
+        from .stream import get_stream_manager
+
+        ctrl = get_stream_manager().get_controller(serial)
+    except Exception:
+        ctrl = None
 
     if not use_ime and not clear and content and _SAFE_ASCII_TEXT_RE.match(content):
-        # Fast path 1: pure safe ASCII uses `adb shell input text` without switching system IME
-        escaped = content.replace(" ", "%s")
-        res = run_adb(["shell", "input", "text", escaped], serial=serial, check=False)
-        if res.returncode == 0 and "INJECT_EVENTS" not in (res.stderr or ""):
-            used_ascii_fast_path = True
+        # Tier 1: pure safe ASCII — prefer ScrcpyController.inject_text (~2ms), else `adb shell input text`
+        if ctrl is not None and ctrl.is_alive:
+            try:
+                if ctrl.inject_text(content):
+                    used_ascii_fast_path = True
+                    type_method = "scrcpy_inject_text"
+            except Exception:
+                pass
+        if not used_ascii_fast_path:
+            escaped = content.replace(" ", "%s")
+            res = run_adb(["shell", "input", "text", escaped], serial=serial, check=False)
+            if res.returncode == 0 and "INJECT_EVENTS" not in (res.stderr or ""):
+                used_ascii_fast_path = True
+                type_method = "adb_input_text"
 
     if not used_ascii_fast_path and not use_ime and d is not None:
-        # Fast path 2: native Accessibility ACTION_SET_TEXT (supports Chinese/Unicode,
+        # Tier 2: native Accessibility ACTION_SET_TEXT (supports Chinese/Unicode,
         # never installs AdbKeyboard.apk, and never switches the user's system IME!)
         explicitly_targeted = any(v is not None for v in (index, resource_id, text, label))
         target_sel = (
@@ -1154,15 +1349,43 @@ def _perform_type_locked(
                     is_password = bool(info.get("password"))
                     if content in actual_text or (is_password and len(actual_text) >= len(content)):
                         used_a11y_set_text = True
+                        type_method = "a11y_set_text"
                         break
             except Exception:
                 continue
 
-    if not used_ascii_fast_path and not used_a11y_set_text:
+    if not used_ascii_fast_path and not used_a11y_set_text and not use_ime:
+        # Tier 3: ScrcpyController clipboard paste (works for Compose / WebView / coordinate --xy Unicode without IME switch!)
+        if ctrl is not None and ctrl.is_alive:
+            backup: Optional[str] = ctrl.last_device_clipboard
+            if backup is None and d is not None:
+                try:
+                    raw_clip = d.clipboard
+                    if isinstance(raw_clip, str):
+                        backup = raw_clip
+                except Exception:
+                    backup = None
+            try:
+                clip_res = ctrl.set_clipboard_paste(
+                    content,
+                    clear=clear,
+                    restore_delay_s=0.30,
+                    backup_clipboard=backup,
+                )
+                if isinstance(clip_res, dict) and clip_res.get("ok") is True:
+                    used_scrcpy_clipboard = True
+                    type_method = "scrcpy_clipboard_paste"
+                    clip_ack_ms = clip_res.get("ack_ms")
+            except Exception:
+                pass
+
+    if not used_ascii_fast_path and not used_a11y_set_text and not used_scrcpy_clipboard:
+        # Tier 4: AdbKeyboard fallback
         if d is None:
             raise RuntimeError(
                 "uiautomator2 connection required for non-ASCII / clear / IME typing when ADB ASCII fast path is unavailable."
             )
+        type_method = "adb_keyboard"
         record_original_ime(serial)
         try:
             if clear:
@@ -1183,17 +1406,35 @@ def _perform_type_locked(
     if enter:
         run_adb(["shell", "input", "keyevent", "KEYCODE_ENTER"], serial=serial, check=False)
 
-    return {
+    _emit_action_telemetry(
+        serial,
+        {
+            "cmd": "type",
+            "status": "ok",
+            "xy": list(xy) if xy is not None else None,
+            "point": list(xy) if xy is not None else None,
+            "index": index,
+            "label": label or text or resource_id or "",
+            "method": type_method,
+        },
+    )
+
+    result_payload: dict[str, Any] = {
         "ok": True,
+        "method": type_method,
         "typed_len": len(content),
         "cleared": clear,
         "enter": enter,
         "focus_confirmed": focus_confirmed,
         "ascii_fast_path": used_ascii_fast_path,
         "a11y_set_text": used_a11y_set_text,
+        "scrcpy_clipboard_paste": used_scrcpy_clipboard,
         "ime_restored": ime_restored,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if clip_ack_ms is not None:
+        result_payload["ack_ms"] = clip_ack_ms
+    return result_payload
 
 
 def _resolve_container_bounds(
@@ -1295,6 +1536,7 @@ def _perform_swipe_locked(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
 
+    container: Optional[tuple[int, int, int, int]] = None
     if from_xy is not None or to_xy is not None:
         if from_xy is None or to_xy is None:
             raise ValueError("Provide both --from x1,y1 and --to x2,y2 for custom coordinate swipe.")
@@ -1340,24 +1582,66 @@ def _perform_swipe_locked(
         else:
             raise ValueError("Direction must be one of: up, down, left, right")
 
-    if duration_ms is not None and serial:
-        _adb_swipe(serial, x1, y1, x2, y2, duration_ms=duration_ms)
-    elif d is not None:
-        if duration_ms is not None:
-            d.swipe(x1, y1, x2, y2, duration=max(0.05, duration_ms / 1000.0))
+    swipe_backend = "adb_input"
+    used_scrcpy_swipe = False
+    eff_swipe_ms = duration_ms if duration_ms is not None else 250
+    if serial and eff_swipe_ms >= 20:
+        try:
+            from .stream import get_stream_manager
+
+            ctrl = get_stream_manager().get_controller(serial)
+        except Exception:
+            ctrl = None
+        if ctrl is not None and ctrl.is_alive:
+            phys_w, phys_h = _resolve_phys_screen_size(serial, d=d)
+            if phys_w <= 0 or phys_h <= 0:
+                phys_w, phys_h = ctrl.video_size
+            try:
+                if ctrl.swipe(x1, y1, x2, y2, phys_w, phys_h, duration_ms=eff_swipe_ms, steps=steps):
+                    used_scrcpy_swipe = True
+                    swipe_backend = "scrcpy_control"
+            except Exception:
+                used_scrcpy_swipe = False
+
+    if not used_scrcpy_swipe:
+        if duration_ms is not None and serial:
+            _adb_swipe(serial, x1, y1, x2, y2, duration_ms=duration_ms)
+            swipe_backend = "adb_input"
+        elif d is not None:
+            swipe_backend = "u2_swipe"
+            if duration_ms is not None:
+                d.swipe(x1, y1, x2, y2, duration=max(0.05, duration_ms / 1000.0))
+            else:
+                d.swipe(x1, y1, x2, y2, steps=steps)
+        elif serial:
+            _adb_swipe(serial, x1, y1, x2, y2, duration_ms=duration_ms or 250)
+            swipe_backend = "adb_input"
         else:
-            d.swipe(x1, y1, x2, y2, steps=steps)
-    elif serial:
-        _adb_swipe(serial, x1, y1, x2, y2, duration_ms=duration_ms or 250)
-    else:
-        raise RuntimeError("Either device serial or uiautomator2 connection is required for swipe")
+            raise RuntimeError("Either device serial or uiautomator2 connection is required for swipe")
 
     if serial:
         invalidate_fg_app(serial)
 
+    _emit_action_telemetry(
+        serial,
+        {
+            "cmd": "swipe",
+            "status": "ok",
+            "from_xy": [x1, y1],
+            "to_xy": [x2, y2],
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "bounds": list(container) if container is not None else None,
+            "index": index,
+            "label": dir_label,
+            "input_backend": swipe_backend,
+        },
+    )
+
     payload: dict[str, Any] = {
         "ok": True,
         "direction": dir_label,
+        "input_backend": swipe_backend,
         "from": [x1, y1],
         "to": [x2, y2],
         "duration_ms": duration_ms,
@@ -1520,7 +1804,20 @@ def _scroll_to_element_locked(
                         sleep_fn=sleep_fn,
                     )
                 if serial and (cx > 0 or cy > 0):
-                    _adb_tap(serial, cx, cy)
+                    _, tap_backend = _fast_tap(serial, cx, cy, screen_size=win_size, d=d)
+                    _emit_action_telemetry(
+                        serial,
+                        {
+                            "cmd": "click",
+                            "status": "ok",
+                            "xy": [cx, cy],
+                            "point": [cx, cy],
+                            "bounds": list(found_rect) if found_rect is not None else None,
+                            "index": None,
+                            "label": label or text or desc or resource_id or "",
+                            "input_backend": tap_backend,
+                        },
+                    )
                 elif found_sel is not None:
                     found_sel.click()
                 elif d is not None and (cx > 0 or cy > 0):

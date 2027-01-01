@@ -11,12 +11,20 @@ from .device import get_cached_u2, get_cached_window_size, run_adb, set_cached_f
 
 NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^:]+:\s+pkg=([^\s]+).*?flags=([^\s)]+)")
 RESUMED_ACTIVITY_RE = re.compile(
-    r"(?:topResumedActivity|mResumedActivity)=ActivityRecord\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)"
+    r"(?:topResumedActivity|mResumedActivity)\s*[:=]\s*ActivityRecord\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)"
+)
+TOP_RESUMED_ACTIVITY_RE = re.compile(
+    r"topResumedActivity\s*[:=]\s*ActivityRecord\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)"
 )
 FOCUS_WINDOW_RE = re.compile(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)")
+FOCUSED_APP_RE = re.compile(r"mFocusedApp=ActivityRecord\{[^\s]+\s+u\d+\s+([^/\s]+)/([^\s}]+)")
+DISPLAY_ACTIVITY_HEADER_RE = re.compile(r"Display\s+#(\d+)")
+DISPLAY_WINDOW_HEADER_RE = re.compile(r"Display:\s*mDisplayId=(\d+)")
 WM_OVERRIDE_RE = re.compile(r"Override size:\s*(\d+)x(\d+)")
 WM_PHYSICAL_RE = re.compile(r"Physical size:\s*(\d+)x(\d+)")
 ORIENTATION_RE = re.compile(r"(?:orientation=|SurfaceOrientation:\s*|mCurrentRotation=ROTATION_)(\d+)")
+CUR_SIZE_RE = re.compile(r"\bcur=(\d+)x(\d+)")
+INIT_SIZE_RE = re.compile(r"\binit=(\d+)x(\d+)")
 
 
 def parse_wm_size_output(wm_output: str, rotation: int = 0) -> tuple[int, int]:
@@ -35,55 +43,211 @@ def parse_wm_size_output(wm_output: str, rotation: int = 0) -> tuple[int, int]:
     return (w, h)
 
 
-def get_screen_size(serial: str, d: Optional["u2.Device"] = None) -> tuple[int, int]:
-    """Return physical pixel `[width, height]` matching UI tree coordinate units."""
-    hot = d or get_cached_u2(serial)
-    if hot is not None:
-        cached = get_cached_window_size(serial, hot)
+def parse_display_size_output(
+    window_displays_out: str,
+    display_id: int,
+    dumpsys_display_out: str = "",
+) -> tuple[int, int]:
+    """Extract `[width, height]` strictly for `display_id` from `dumpsys window displays` or `dumpsys display`.
+
+    Never falls back to Display 0's dimensions.
+    """
+    target_id = int(display_id)
+
+    # 1. `dumpsys window displays` block matching `Display: mDisplayId=<id>`
+    if window_displays_out:
+        in_target = False
+        block_lines: list[str] = []
+        for line in window_displays_out.splitlines():
+            hm = DISPLAY_WINDOW_HEADER_RE.search(line)
+            if hm:
+                if in_target:
+                    break
+                in_target = int(hm.group(1)) == target_id
+                if in_target:
+                    block_lines.append(line)
+                continue
+            if in_target:
+                block_lines.append(line)
+
+        if block_lines:
+            block = "\n".join(block_lines)
+            cur_m = CUR_SIZE_RE.search(block)
+            if cur_m:
+                w, h = int(cur_m.group(1)), int(cur_m.group(2))
+                if w > 0 and h > 0:
+                    return (w, h)
+            init_m = INIT_SIZE_RE.search(block)
+            if init_m:
+                w, h = int(init_m.group(1)), int(init_m.group(2))
+                if w > 0 and h > 0:
+                    rot_m = ORIENTATION_RE.search(block)
+                    rot = int(rot_m.group(1)) if rot_m else 0
+                    if rot in (1, 3, 90, 270):
+                        return (h, w)
+                    return (w, h)
+
+    # 2. `dumpsys display` `DisplayInfo{..., displayId <id>, ..., real W x H}` or `DisplayViewport`
+    combined_disp = dumpsys_display_out or ""
+    if combined_disp:
+        info_re = re.compile(
+            rf"displayId\s+{target_id}\b[^\n}}]*?\breal\s+(\d+)\s*x\s*(\d+)"
+        )
+        im = info_re.search(combined_disp)
+        if im:
+            w, h = int(im.group(1)), int(im.group(2))
+            if w > 0 and h > 0:
+                return (w, h)
+
+        for vp_match in re.finditer(r"DisplayViewport\{([^}]+)\}", combined_disp):
+            vp = vp_match.group(1)
+            if not re.search(rf"\bdisplayId={target_id}\b", vp):
+                continue
+            dw = re.search(r"\bdeviceWidth=(\d+)", vp)
+            dh = re.search(r"\bdeviceHeight=(\d+)", vp)
+            if dw and dh:
+                w, h = int(dw.group(1)), int(dh.group(1))
+                if w > 0 and h > 0:
+                    return (w, h)
+
+    return (0, 0)
+
+
+def parse_top_activity_output(output: str, display_id: int = 0) -> dict[str, str]:
+    """Parse `dumpsys activity activities` or `dumpsys window displays` strictly for `display_id`.
+
+    Android 17+ lists the most recently focused display first (e.g. `Display #11` before `Display #0`),
+    so when `Display #N` / `Display: mDisplayId=N` headers are present, only lines inside the matching
+    display block are considered. When no display headers appear (e.g. minimal mock fixtures), falls
+    back to direct matching for backward compatibility.
+    """
+    if not output:
+        return {"package": "", "activity": ""}
+
+    target_id = int(display_id)
+    lines = output.splitlines()
+    has_headers = any(
+        DISPLAY_ACTIVITY_HEADER_RE.search(ln) or DISPLAY_WINDOW_HEADER_RE.search(ln)
+        for ln in lines
+    )
+
+    def _format_pair(pkg: str, act: str) -> dict[str, str]:
+        if act.startswith("."):
+            act = pkg + act
+        return {"package": pkg, "activity": act}
+
+    def _pick_from_lines(candidate_lines: list[str]) -> dict[str, str]:
+        # Prefer topResumedActivity if present, then mResumedActivity, then window focus/app
+        for line in candidate_lines:
+            m = TOP_RESUMED_ACTIVITY_RE.search(line)
+            if m:
+                return _format_pair(m.group(1), m.group(2))
+        for line in candidate_lines:
+            m = RESUMED_ACTIVITY_RE.search(line)
+            if m:
+                return _format_pair(m.group(1), m.group(2))
+        for line in candidate_lines:
+            m = FOCUS_WINDOW_RE.search(line) or FOCUSED_APP_RE.search(line)
+            if m:
+                return _format_pair(m.group(1), m.group(2))
+        return {"package": "", "activity": ""}
+
+    if not has_headers:
+        return _pick_from_lines(lines)
+
+    current_display: Optional[int] = None
+    target_lines: list[str] = []
+    for line in lines:
+        hm = DISPLAY_ACTIVITY_HEADER_RE.search(line) or DISPLAY_WINDOW_HEADER_RE.search(line)
+        if hm:
+            current_display = int(hm.group(1))
+            continue
+        if current_display == target_id:
+            target_lines.append(line)
+
+    return _pick_from_lines(target_lines)
+
+
+def get_screen_size(
+    serial: Optional[str] = None,
+    d: Optional["u2.Device"] = None,
+    display_id: int = 0,
+) -> tuple[int, int]:
+    """Return physical pixel `[width, height]` matching UI tree coordinate units for `display_id`."""
+    eff_display = int(display_id or 0)
+    if eff_display == 0:
+        hot = d or (get_cached_u2(serial) if serial else None)
+        if hot is not None and serial:
+            cached = get_cached_window_size(serial, hot, display_id=0)
+            if cached and cached[0] > 0 and cached[1] > 0:
+                return cached
+
+        res = run_adb(
+            [
+                "shell",
+                "wm size; dumpsys display | grep -m1 'mViewports='; dumpsys input | grep -m1 'SurfaceOrientation'",
+            ],
+            serial=serial,
+            check=False,
+        )
+        out = res.stdout or ""
+        rot_m = ORIENTATION_RE.search(out)
+        rotation = int(rot_m.group(1)) if rot_m else 0
+        w, h = parse_wm_size_output(out, rotation=rotation)
+        if w > 0 and h > 0:
+            if serial:
+                set_cached_window_size(serial, (w, h), display_id=0)
+            return (w, h)
+
+        # Secondary fallback: DisplayViewport deviceWidth/deviceHeight (also pixels, never dp)
+        dv_w = re.search(r"deviceWidth=(\d+)", out)
+        dv_h = re.search(r"deviceHeight=(\d+)", out)
+        if dv_w and dv_h:
+            size = (int(dv_w.group(1)), int(dv_h.group(1)))
+            if serial:
+                set_cached_window_size(serial, size, display_id=0)
+            return size
+
+        return (0, 0)
+
+    # Secondary / virtual display (`display_id != 0`): never fall back to Display 0!
+    if serial:
+        cached = get_cached_window_size(serial, None, display_id=eff_display)
         if cached and cached[0] > 0 and cached[1] > 0:
             return cached
 
-    res = run_adb(
-        [
-            "shell",
-            "wm size; dumpsys display | grep -m1 'mViewports='; dumpsys input | grep -m1 'SurfaceOrientation'",
-        ],
-        serial=serial,
-        check=False,
-    )
-    out = res.stdout or ""
-    rot_m = ORIENTATION_RE.search(out)
-    rotation = int(rot_m.group(1)) if rot_m else 0
-    w, h = parse_wm_size_output(out, rotation=rotation)
-    if w > 0 and h > 0:
-        set_cached_window_size(serial, (w, h))
-        return (w, h)
+    win_res = run_adb(["shell", "dumpsys window displays"], serial=serial, check=False)
+    size = parse_display_size_output(win_res.stdout or "", eff_display)
+    if size[0] > 0 and size[1] > 0:
+        if serial:
+            set_cached_window_size(serial, size, display_id=eff_display)
+        return size
 
-    # Secondary fallback: DisplayViewport deviceWidth/deviceHeight (also pixels, never dp)
-    dv_w = re.search(r"deviceWidth=(\d+)", out)
-    dv_h = re.search(r"deviceHeight=(\d+)", out)
-    if dv_w and dv_h:
-        size = (int(dv_w.group(1)), int(dv_h.group(1)))
-        set_cached_window_size(serial, size)
+    disp_res = run_adb(["shell", "dumpsys display"], serial=serial, check=False)
+    size = parse_display_size_output("", eff_display, dumpsys_display_out=disp_res.stdout or "")
+    if size[0] > 0 and size[1] > 0:
+        if serial:
+            set_cached_window_size(serial, size, display_id=eff_display)
         return size
 
     return (0, 0)
 
 
-def get_top_activity(serial: str) -> dict[str, str]:
+def get_top_activity(serial: Optional[str] = None, display_id: int = 0) -> dict[str, str]:
+    eff_display = int(display_id or 0)
     res = run_adb(
-        ["shell", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 4"],
+        [
+            "shell",
+            "dumpsys activity activities | grep -E 'Display #[0-9]+|topResumedActivity|mResumedActivity'",
+        ],
         serial=serial,
         check=False,
     )
-    for line in res.stdout.splitlines():
-        m = RESUMED_ACTIVITY_RE.search(line)
-        if m:
-            pkg, act = m.group(1), m.group(2)
-            if act.startswith("."):
-                act = pkg + act
-            set_cached_fg_app(serial, pkg)
-            return {"package": pkg, "activity": act}
+    parsed = parse_top_activity_output(res.stdout or "", display_id=eff_display)
+    if parsed.get("package"):
+        if serial:
+            set_cached_fg_app(serial, parsed["package"], display_id=eff_display)
+        return parsed
 
     if res.returncode != 0:
         err_low = (res.stderr or "").lower()
@@ -91,18 +255,18 @@ def get_top_activity(serial: str) -> dict[str, str]:
             return {"package": "", "activity": ""}
 
     win = run_adb(
-        ["shell", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4"],
+        [
+            "shell",
+            "dumpsys window displays | grep -E 'Display: mDisplayId=[0-9]+|mCurrentFocus|mFocusedApp'",
+        ],
         serial=serial,
         check=False,
     )
-    for line in win.stdout.splitlines():
-        m = FOCUS_WINDOW_RE.search(line)
-        if m:
-            pkg, act = m.group(1), m.group(2)
-            if act.startswith("."):
-                act = pkg + act
-            set_cached_fg_app(serial, pkg)
-            return {"package": pkg, "activity": act}
+    parsed_win = parse_top_activity_output(win.stdout or "", display_id=eff_display)
+    if parsed_win.get("package"):
+        if serial:
+            set_cached_fg_app(serial, parsed_win["package"], display_id=eff_display)
+        return parsed_win
     return {"package": "", "activity": ""}
 
 
@@ -267,9 +431,11 @@ def inspect_device_state(
     package: Optional[str] = None,
     include_notifications: bool = True,
     log_lines: int = 15,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    current = get_top_activity(serial)
+    eff_display = int(display_id or 0)
+    current = get_top_activity(serial, display_id=eff_display)
     meta_res = run_adb(
         [
             "shell",
@@ -287,7 +453,7 @@ def inspect_device_state(
         if "mWakefulness=" in ln:
             wakefulness = ln.split("mWakefulness=", 1)[1].strip()
 
-    w, h = get_screen_size(serial, d=d)
+    w, h = get_screen_size(serial, d=d, display_id=eff_display)
     target_pkg = package or current.get("package") or None
 
     recent_errors = (
@@ -298,6 +464,7 @@ def inspect_device_state(
     state: dict[str, Any] = {
         "ok": True,
         "serial": serial,
+        "display_id": eff_display,
         "model": model,
         "android_version": android_ver,
         "sdk": sdk,

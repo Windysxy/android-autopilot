@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,11 +14,12 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     import uiautomator2 as u2
 
+_CACHE_LOCK = threading.RLock()
 _ADB_PATH_CACHE: Optional[str] = None
 _U2_CACHE: dict[str, Any] = {}
-_WINDOW_SIZE_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
+_WINDOW_SIZE_CACHE: dict[tuple[str, int], tuple[tuple[int, int], float]] = {}
 _ANIM_SCALE_CACHE: dict[str, tuple[Optional[float], float]] = {}
-_FG_APP_CACHE: dict[str, tuple[str, float]] = {}
+_FG_APP_CACHE: dict[tuple[str, int], tuple[str, float]] = {}
 _ORIGINAL_IME_MEM: dict[str, str] = {}
 
 _WINDOW_SIZE_TTL_SEC = 10.0
@@ -175,17 +177,25 @@ def get_cached_u2(serial: str) -> Optional[Any]:
     return _U2_CACHE.get(serial)
 
 
+def invalidate_device_caches(serial: Optional[str] = None) -> None:
+    """Clear all per-device caches (all display_ids for `serial`, or all serials if None)."""
+    with _CACHE_LOCK:
+        if serial is None:
+            _U2_CACHE.clear()
+            _WINDOW_SIZE_CACHE.clear()
+            _ANIM_SCALE_CACHE.clear()
+            _FG_APP_CACHE.clear()
+        else:
+            _U2_CACHE.pop(serial, None)
+            _ANIM_SCALE_CACHE.pop(serial, None)
+            for key in [k for k in _WINDOW_SIZE_CACHE if k[0] == serial]:
+                _WINDOW_SIZE_CACHE.pop(key, None)
+            for key in [k for k in _FG_APP_CACHE if k[0] == serial]:
+                _FG_APP_CACHE.pop(key, None)
+
+
 def invalidate_u2(serial: Optional[str] = None) -> None:
-    if serial is None:
-        _U2_CACHE.clear()
-        _WINDOW_SIZE_CACHE.clear()
-        _ANIM_SCALE_CACHE.clear()
-        _FG_APP_CACHE.clear()
-    else:
-        _U2_CACHE.pop(serial, None)
-        _WINDOW_SIZE_CACHE.pop(serial, None)
-        _ANIM_SCALE_CACHE.pop(serial, None)
-        _FG_APP_CACHE.pop(serial, None)
+    invalidate_device_caches(serial)
 
 
 def cached_u2_serials() -> list[str]:
@@ -196,43 +206,64 @@ def get_cached_window_size(
     serial: str,
     d: Optional[Any] = None,
     force_refresh: bool = False,
+    display_id: int = 0,
 ) -> Optional[tuple[int, int]]:
+    eff_display = int(display_id or 0)
+    key = (serial, eff_display)
     now = time.monotonic()
-    if not force_refresh and serial in _WINDOW_SIZE_CACHE:
-        size, ts = _WINDOW_SIZE_CACHE[serial]
-        if (now - ts) < _WINDOW_SIZE_TTL_SEC:
-            return size
+    with _CACHE_LOCK:
+        if not force_refresh and key in _WINDOW_SIZE_CACHE:
+            size, ts = _WINDOW_SIZE_CACHE[key]
+            if (now - ts) < _WINDOW_SIZE_TTL_SEC:
+                return size
 
-    dev = d or _U2_CACHE.get(serial)
-    if dev is not None:
-        try:
-            w, h = dev.window_size()
-            if w > 0 and h > 0:
-                _WINDOW_SIZE_CACHE[serial] = ((int(w), int(h)), now)
-                return (int(w), int(h))
-        except Exception:
-            pass
-    return _WINDOW_SIZE_CACHE[serial][0] if serial in _WINDOW_SIZE_CACHE else None
+    # `uiautomator2.Device.window_size()` always returns Display 0; never use it for secondary displays.
+    if eff_display == 0:
+        dev = d or _U2_CACHE.get(serial)
+        if dev is not None:
+            try:
+                w, h = dev.window_size()
+                if w > 0 and h > 0:
+                    size_val = (int(w), int(h))
+                    with _CACHE_LOCK:
+                        _WINDOW_SIZE_CACHE[key] = (size_val, now)
+                    return size_val
+            except Exception:
+                pass
+    with _CACHE_LOCK:
+        return _WINDOW_SIZE_CACHE[key][0] if key in _WINDOW_SIZE_CACHE else None
 
 
-def set_cached_window_size(serial: str, size: tuple[int, int]) -> None:
+def set_cached_window_size(serial: str, size: tuple[int, int], display_id: int = 0) -> None:
     if size[0] > 0 and size[1] > 0:
-        _WINDOW_SIZE_CACHE[serial] = (size, time.monotonic())
+        key = (serial, int(display_id or 0))
+        with _CACHE_LOCK:
+            _WINDOW_SIZE_CACHE[key] = ((int(size[0]), int(size[1])), time.monotonic())
 
 
-def invalidate_window_size(serial: Optional[str] = None) -> None:
-    if serial is None:
-        _WINDOW_SIZE_CACHE.clear()
-    else:
-        _WINDOW_SIZE_CACHE.pop(serial, None)
+def update_cached_window_size(serial: str, size: tuple[int, int], display_id: int = 0) -> None:
+    """Atomically refresh cached screen dimensions (e.g., on stream orientation/rotation change)."""
+    set_cached_window_size(serial, size, display_id=display_id)
+
+
+def invalidate_window_size(serial: Optional[str] = None, display_id: Optional[int] = None) -> None:
+    with _CACHE_LOCK:
+        if serial is None:
+            _WINDOW_SIZE_CACHE.clear()
+        elif display_id is None:
+            for key in [k for k in _WINDOW_SIZE_CACHE if k[0] == serial]:
+                _WINDOW_SIZE_CACHE.pop(key, None)
+        else:
+            _WINDOW_SIZE_CACHE.pop((serial, int(display_id)), None)
 
 
 def get_cached_anim_scale(serial: str, force_refresh: bool = False) -> Optional[float]:
     now = time.monotonic()
-    if not force_refresh and serial in _ANIM_SCALE_CACHE:
-        val, ts = _ANIM_SCALE_CACHE[serial]
-        if (now - ts) < _ANIM_SCALE_TTL_SEC:
-            return val
+    with _CACHE_LOCK:
+        if not force_refresh and serial in _ANIM_SCALE_CACHE:
+            val, ts = _ANIM_SCALE_CACHE[serial]
+            if (now - ts) < _ANIM_SCALE_TTL_SEC:
+                return val
     res = run_adb(["shell", "settings", "get", "global", "animator_duration_scale"], serial=serial, check=False)
     raw = (res.stdout or "").strip()
     scale: Optional[float]
@@ -240,19 +271,23 @@ def get_cached_anim_scale(serial: str, force_refresh: bool = False) -> Optional[
         scale = float(raw) if raw and raw != "null" else 1.0
     except ValueError:
         scale = None
-    _ANIM_SCALE_CACHE[serial] = (scale, now)
+    with _CACHE_LOCK:
+        _ANIM_SCALE_CACHE[serial] = (scale, now)
     return scale
 
 
 def invalidate_anim_scale(serial: Optional[str] = None) -> None:
-    if serial is None:
-        _ANIM_SCALE_CACHE.clear()
-    else:
-        _ANIM_SCALE_CACHE.pop(serial, None)
+    with _CACHE_LOCK:
+        if serial is None:
+            _ANIM_SCALE_CACHE.clear()
+        else:
+            _ANIM_SCALE_CACHE.pop(serial, None)
 
 
-def get_cached_fg_app(serial: str) -> Optional[str]:
-    entry = _FG_APP_CACHE.get(serial)
+def get_cached_fg_app(serial: str, display_id: int = 0) -> Optional[str]:
+    key = (serial, int(display_id or 0))
+    with _CACHE_LOCK:
+        entry = _FG_APP_CACHE.get(key)
     if entry is None:
         return None
     pkg, ts = entry
@@ -261,17 +296,23 @@ def get_cached_fg_app(serial: str) -> Optional[str]:
     return None
 
 
-def set_cached_fg_app(serial: str, pkg: Optional[str]) -> None:
+def set_cached_fg_app(serial: str, pkg: Optional[str], display_id: int = 0) -> None:
     cleaned = (pkg or "").strip()
     if serial and cleaned:
-        _FG_APP_CACHE[serial] = (cleaned, time.monotonic())
+        key = (serial, int(display_id or 0))
+        with _CACHE_LOCK:
+            _FG_APP_CACHE[key] = (cleaned, time.monotonic())
 
 
-def invalidate_fg_app(serial: Optional[str] = None) -> None:
-    if serial is None:
-        _FG_APP_CACHE.clear()
-    else:
-        _FG_APP_CACHE.pop(serial, None)
+def invalidate_fg_app(serial: Optional[str] = None, display_id: Optional[int] = None) -> None:
+    with _CACHE_LOCK:
+        if serial is None:
+            _FG_APP_CACHE.clear()
+        elif display_id is None:
+            for key in [k for k in _FG_APP_CACHE if k[0] == serial]:
+                _FG_APP_CACHE.pop(key, None)
+        else:
+            _FG_APP_CACHE.pop((serial, int(display_id)), None)
 
 
 def _ime_state_file(serial: str) -> Path:

@@ -76,11 +76,13 @@ _FLAG_ALIASES = {
     "max_size": "--max-size",
     "fps": "--fps",
     "analyze": "--analyze",
+    "annotate": "--annotate",
 }
 
 _FALSE_FLAG_ALIASES = {
     "restore_ime": "--keep-ime",
     "analyze": "--no-analyze",
+    "annotate": "--no-annotate",
 }
 
 _COORD_KEYS = frozenset({"xy", "from_xy", "to_xy", "from", "to"})
@@ -134,6 +136,18 @@ def _split_inline_commands(text: str) -> list[str]:
     return chunks
 
 
+class BatchStep(list):
+    """A `list[str]` argv that optionally carries deterministic fallback selector argvs.
+
+    Subclasses `list` so existing callers inspecting `step[0]`, `isinstance(step, list)`,
+    `step == [...]`, or serializing with `json.dumps` remain 100% backward compatible.
+    """
+
+    def __init__(self, argv: list[str], fallbacks: Optional[list[list[str]]] = None) -> None:
+        super().__init__(argv)
+        self.fallbacks: list[list[str]] = [list(fb) for fb in (fallbacks or [])]
+
+
 def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
     cmd = str(step.get("cmd") or step.get("op") or "").strip()
     if not cmd:
@@ -142,7 +156,7 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
         return [cmd, *[str(a) for a in step["args"]]]
 
     argv = [cmd]
-    consumed: set[str] = {"cmd", "op"}
+    consumed: set[str] = {"cmd", "op", "fallbacks"}
     for pos_key in _POSITIONAL_KEYS.get(cmd, ()):
         if pos_key in step and step[pos_key] is not None:
             argv.append(str(step[pos_key]))
@@ -163,6 +177,45 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
         else:
             argv.extend([flag, str(v)])
     return argv
+
+
+def _dict_step_to_batch_step(step: dict[str, Any]) -> list[str]:
+    primary = _dict_step_to_argv(step)
+    raw_fallbacks = step.get("fallbacks")
+    if not raw_fallbacks:
+        return primary
+    if not isinstance(raw_fallbacks, list):
+        raise ValueError(f"Batch step 'fallbacks' must be a list, got {type(raw_fallbacks).__name__}")
+
+    base_cmd = str(step.get("cmd") or step.get("op") or "").strip()
+    parsed_fallbacks: list[list[str]] = []
+    for fb in raw_fallbacks:
+        if isinstance(fb, dict):
+            if "cmd" not in fb and "op" not in fb:
+                merged = {"cmd": base_cmd, **fb}
+            else:
+                merged = fb
+            parsed_fallbacks.append(_dict_step_to_argv(merged))
+        elif isinstance(fb, str):
+            tokens = _strip_leading_aap(shlex.split(fb))
+            if not tokens:
+                continue
+            if tokens[0].startswith("-") and base_cmd:
+                tokens = [base_cmd, *tokens]
+            parsed_fallbacks.append(tokens)
+        elif isinstance(fb, list):
+            tokens = [str(t) for t in fb]
+            if not tokens:
+                continue
+            if tokens[0].startswith("-") and base_cmd:
+                tokens = [base_cmd, *tokens]
+            parsed_fallbacks.append(tokens)
+        else:
+            raise ValueError(f"Unsupported fallback item type: {type(fb).__name__}")
+
+    if not parsed_fallbacks:
+        return primary
+    return BatchStep(primary, fallbacks=parsed_fallbacks)
 
 
 def _strip_leading_aap(tokens: list[str]) -> list[str]:
@@ -205,7 +258,11 @@ def parse_batch_steps(
                 if tokens:
                     steps.append(tokens)
             elif isinstance(item, dict):
-                steps.append(_dict_step_to_argv(item))
+                steps.append(_dict_step_to_batch_step(item))
+            elif isinstance(item, list):
+                tokens = _strip_leading_aap([str(t) for t in item])
+                if tokens:
+                    steps.append(tokens)
             else:
                 raise ValueError(f"Unsupported batch item type: {type(item).__name__}")
         return steps
@@ -297,7 +354,7 @@ def _has_opaque_surface(entry: dict[str, Any]) -> bool:
 
 def run_batch(
     cli_group: click.Group,
-    steps: list[list[str]],
+    steps: list[Any],
     serial: Optional[str] = None,
     timeout_scale: float = 1.0,
     continue_on_error: bool = False,
@@ -317,10 +374,21 @@ def run_batch(
             "results": [],
         }
 
+    normalized_steps: list[tuple[list[str], list[list[str]]]] = []
+    for raw_step in steps:
+        if isinstance(raw_step, dict):
+            parsed = _dict_step_to_batch_step(raw_step)
+            fallbacks = parsed.fallbacks if isinstance(parsed, BatchStep) else []
+            normalized_steps.append((list(parsed), fallbacks))
+        elif isinstance(raw_step, BatchStep):
+            normalized_steps.append((list(raw_step), list(raw_step.fallbacks)))
+        else:
+            normalized_steps.append((list(raw_step), []))
+
     # Pre-resolve device serial once so individual steps don't repeat `adb devices -l`.
     resolved_serial = serial
     if resolved_serial is None:
-        non_sleep = [s for s in steps if s and s[0] not in ("sleep", "devices")]
+        non_sleep = [toks for toks, _ in normalized_steps if toks and toks[0] not in ("sleep", "devices")]
         if non_sleep:
             resolved_serial = resolve_serial(None)
 
@@ -339,38 +407,29 @@ def run_batch(
         if path and path not in snapshots:
             snapshots.append(path)
 
-    for idx, tokens in enumerate(steps, start=1):
-        cmd_name = tokens[0]
-        t_step = time.perf_counter()
+    def _exec_single_argv(idx: int, argv_tokens: list[str]) -> dict[str, Any]:
+        cmd_name = argv_tokens[0]
+        t_attempt = time.perf_counter()
 
         if cmd_name == "sleep":
             try:
-                sec = float(tokens[1]) if len(tokens) > 1 else 0.2
+                sec = float(argv_tokens[1]) if len(argv_tokens) > 1 else 0.2
                 time.sleep(max(0.0, sec))
-                dt = round((time.perf_counter() - t_step) * 1000, 1)
-                results.append({"step": idx, "cmd": tokens, "ok": True, "output": f"Slept {sec}s", "elapsed_ms": dt})
-                passed += 1
+                dt = round((time.perf_counter() - t_attempt) * 1000, 1)
+                return {"step": idx, "cmd": argv_tokens, "ok": True, "output": f"Slept {sec}s", "elapsed_ms": dt}
             except Exception as exc:
-                dt = round((time.perf_counter() - t_step) * 1000, 1)
-                results.append({"step": idx, "cmd": tokens, "ok": False, "error": str(exc), "elapsed_ms": dt})
-                overall_ok = False
-                if not continue_on_error:
-                    break
-            continue
+                dt = round((time.perf_counter() - t_attempt) * 1000, 1)
+                return {"step": idx, "cmd": argv_tokens, "ok": False, "error": str(exc), "elapsed_ms": dt}
 
         if cmd_name in ("batch", "daemon"):
-            dt = round((time.perf_counter() - t_step) * 1000, 1)
-            results.append({
+            dt = round((time.perf_counter() - t_attempt) * 1000, 1)
+            return {
                 "step": idx,
-                "cmd": tokens,
+                "cmd": argv_tokens,
                 "ok": False,
                 "error": f"Nested '{cmd_name}' command is not allowed inside batch.",
                 "elapsed_ms": dt,
-            })
-            overall_ok = False
-            if not continue_on_error:
-                break
-            continue
+            }
 
         full_argv: list[str] = ["--no-daemon"]
         if resolved_serial:
@@ -379,7 +438,7 @@ def run_batch(
             full_argv.extend(["--timeout-scale", str(timeout_scale)])
         if step_json:
             full_argv.append("--json")
-        full_argv.extend(tokens)
+        full_argv.extend(argv_tokens)
 
         out_buf = io.StringIO()
         err_buf = io.StringIO()
@@ -402,41 +461,80 @@ def run_batch(
             step_ok = False
             error_msg = str(exc)
 
-        dt = round((time.perf_counter() - t_step) * 1000, 1)
+        dt = round((time.perf_counter() - t_attempt) * 1000, 1)
         stdout_text = out_buf.getvalue().strip()
-        entry: dict[str, Any] = {
+        attempt_entry: dict[str, Any] = {
             "step": idx,
-            "cmd": tokens,
+            "cmd": argv_tokens,
             "ok": step_ok,
             "elapsed_ms": dt,
         }
         if stdout_text:
             if step_json:
                 try:
-                    entry["data"] = json.loads(stdout_text)
+                    attempt_entry["data"] = json.loads(stdout_text)
                 except json.JSONDecodeError:
-                    entry["output"] = stdout_text
+                    attempt_entry["output"] = stdout_text
             else:
-                entry["output"] = stdout_text
+                attempt_entry["output"] = stdout_text
 
-        data_obj = entry.get("data")
+        data_obj = attempt_entry.get("data")
+        if step_ok and isinstance(data_obj, dict) and data_obj.get("ok") is False:
+            step_ok = False
+            attempt_entry["ok"] = False
+            if not error_msg:
+                error_msg = str(data_obj.get("error") or "Step returned ok=False")
+
         if not step_ok and isinstance(data_obj, dict) and data_obj.get("error_code"):
-            entry["error_code"] = data_obj["error_code"]
+            attempt_entry["error_code"] = data_obj["error_code"]
             if error_msg and error_msg.startswith("Exited with code") and data_obj.get("error"):
                 error_msg = f"[{data_obj['error_code']}] {data_obj['error']}"
-        elif not step_ok and isinstance(entry.get("output"), str) and "hierarchy_timeout" in entry["output"]:
-            entry["error_code"] = "hierarchy_timeout"
+        elif not step_ok and isinstance(attempt_entry.get("output"), str) and "hierarchy_timeout" in attempt_entry["output"]:
+            attempt_entry["error_code"] = "hierarchy_timeout"
 
         if error_msg:
-            entry["error"] = error_msg
+            attempt_entry["error"] = error_msg
         elif err_buf.getvalue().strip():
-            entry["stderr"] = err_buf.getvalue().strip()
+            attempt_entry["stderr"] = err_buf.getvalue().strip()
+        return attempt_entry
 
-        step_snaps = _extract_step_snapshots(entry)
-        for sp in step_snaps:
+    for idx, (tokens, fallbacks) in enumerate(normalized_steps, start=1):
+        cmd_name = tokens[0]
+        t_step = time.perf_counter()
+        entry = _exec_single_argv(idx, tokens)
+
+        for sp in _extract_step_snapshots(entry):
             _record_snapshot(sp)
 
-        if not step_ok and capture_top_app_on_error and cmd_name != "devices":
+        if not entry["ok"] and fallbacks:
+            primary_error = entry.get("error")
+            last_entry = entry
+            for fb_idx, fb_tokens in enumerate(fallbacks):
+                fb_entry = _exec_single_argv(idx, fb_tokens)
+                for sp in _extract_step_snapshots(fb_entry):
+                    _record_snapshot(sp)
+                last_entry = fb_entry
+                if fb_entry["ok"]:
+                    fb_entry["cmd"] = list(tokens)
+                    fb_entry["executed_cmd"] = list(fb_tokens)
+                    fb_entry["fallback_used"] = fb_idx
+                    if primary_error:
+                        fb_entry["primary_error"] = primary_error
+                    fb_entry["elapsed_ms"] = round((time.perf_counter() - t_step) * 1000, 1)
+                    entry = fb_entry
+                    break
+            else:
+                last_entry["cmd"] = list(tokens)
+                last_entry["fallbacks_tried"] = len(fallbacks)
+                if primary_error and not last_entry.get("error"):
+                    last_entry["error"] = primary_error
+                last_entry["elapsed_ms"] = round((time.perf_counter() - t_step) * 1000, 1)
+                entry = last_entry
+
+        step_ok = bool(entry["ok"])
+        step_snaps = _extract_step_snapshots(entry)
+
+        if not step_ok and capture_top_app_on_error and cmd_name not in ("devices", "sleep", "batch", "daemon"):
             top_app = _safe_top_app(resolved_serial)
             if top_app:
                 entry["top_app"] = top_app
@@ -450,7 +548,7 @@ def run_batch(
             if not continue_on_error:
                 break
 
-        if stop_on_opaque and _has_opaque_surface(entry):
+        if stop_on_opaque and cmd_name not in ("sleep", "batch", "daemon") and _has_opaque_surface(entry):
             if step_snaps:
                 opaque_snapshot = step_snaps[-1]
             elif resolved_serial:
@@ -483,13 +581,13 @@ def run_batch(
             stopped_on_opaque = True
             stopped_reason = "opaque_ui_surface"
             stopped_at_step = idx
-            skipped_steps = len(steps) - idx
+            skipped_steps = len(normalized_steps) - idx
             break
 
     payload: dict[str, Any] = {
         "ok": overall_ok,
         "serial": resolved_serial,
-        "steps_total": len(steps),
+        "steps_total": len(normalized_steps),
         "steps_passed": passed,
         "elapsed_ms": round((time.perf_counter() - t_total) * 1000, 1),
         "snapshots": snapshots,
