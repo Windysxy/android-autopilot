@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import collections
+import hashlib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -8,6 +11,7 @@ import re
 import socket
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1053,6 +1057,95 @@ def find_clickable_ancestor_bounds(
     return _dfs(root, None)
 
 
+_IGNORED_FG_PACKAGES: frozenset[str] = frozenset({
+    "com.android.systemui",
+    "miui.systemui.plugin",
+})
+_IME_PKG_SUBSTRINGS: tuple[str, ...] = (
+    "inputmethod",
+    "gboard",
+    "sogou",
+    "baidu.input",
+    "adbkeyboard",
+)
+_PKG_SEG_SPLIT_RE = re.compile(r"[._-]+")
+
+
+def _is_ignored_fg_pkg(pkg: str) -> bool:
+    low = (pkg or "").strip().lower()
+    if not low:
+        return True
+    if low in _IGNORED_FG_PACKAGES:
+        return True
+    if any(tok in low for tok in _IME_PKG_SUBSTRINGS):
+        return True
+    if "ime" in _PKG_SEG_SPLIT_RE.split(low):
+        return True
+    return False
+
+
+def infer_fg_pkg_from_elements(elements: list[UiElement]) -> Optional[str]:
+    """Infer dominant foreground package from parsed UI elements with zero ADB calls."""
+    counts: collections.Counter[str] = collections.Counter()
+    for elem in elements:
+        pkg = (elem.package or "").strip()
+        if not _is_ignored_fg_pkg(pkg):
+            counts[pkg] += 1
+    if not counts:
+        return None
+    return counts.most_common(1)[0][0]
+
+
+@dataclass
+class StateSnapshot:
+    state_id: str
+    timestamp: float
+    serial: str
+    session: str
+    display_id: int
+    fg_pkg: Optional[str]
+    screen_size: Optional[tuple[int, int]]
+    stream_frame_id: Optional[str]
+    pinned_frame: Optional[Any]
+    elements: list[UiElement]
+
+
+_STATE_RING_LOCK = threading.Lock()
+_STATE_RING_MAX = 16
+_STATE_ID_COUNTER = itertools.count(1)
+_STATE_RING: dict[tuple[str, str, int], collections.OrderedDict[str, StateSnapshot]] = {}
+
+
+def _state_scope(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> tuple[str, str, int]:
+    raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+    norm_session = normalize_session_name(raw_session)
+    return (serial, norm_session, int(display_id or 0))
+
+
+def generate_state_id(
+    xml_text: Optional[str] = None,
+    elements: Optional[list[UiElement]] = None,
+) -> str:
+    """Generate a compact monotonic observation state token (`st_<8hex>`)."""
+    with _STATE_RING_LOCK:
+        seq = next(_STATE_ID_COUNTER)
+    h = hashlib.sha1()
+    if xml_text is not None:
+        h.update(xml_text.encode("utf-8", errors="replace"))
+    elif elements:
+        sig = "\n".join(
+            f"{e.index}|{e.resource_id}|{e.text}|{e.content_desc}|{e.bounds}"
+            for e in elements
+        )
+        h.update(sig.encode("utf-8", errors="replace"))
+    h.update(f"|{seq}".encode("ascii"))
+    return f"st_{h.hexdigest()[:8]}"
+
+
 def cache_path_for(
     serial: str,
     session: Optional[str] = None,
@@ -1077,16 +1170,159 @@ def save_tree_cache(
     elements: list[UiElement],
     session: Optional[str] = None,
     display_id: int = 0,
+    *,
+    xml_text: Optional[str] = None,
+    fg_pkg: Optional[str] = None,
+    screen_size: Optional[tuple[int, int]] = None,
+    pinned_frame: Optional[Any] = None,
+    state_id: Optional[str] = None,
 ) -> Path:
     path = cache_path_for(serial, session=session, display_id=display_id)
+    scope = _state_scope(serial, session=session, display_id=display_id)
+    _, norm_session, eff_display = scope
+
+    eff_fg_pkg = fg_pkg or infer_fg_pkg_from_elements(elements)
+    eff_state_id = state_id or generate_state_id(xml_text=xml_text, elements=elements)
+    now = time.time()
+    stream_frame_id: Optional[str] = getattr(pinned_frame, "frame_id", None) if pinned_frame is not None else None
+
+    eff_screen_size: Optional[tuple[int, int]] = None
+    if screen_size is not None and len(screen_size) == 2:
+        eff_screen_size = (int(screen_size[0]), int(screen_size[1]))
+    elif pinned_frame is not None:
+        p_sz = getattr(pinned_frame, "screen_size", None)
+        if p_sz is not None and len(p_sz) == 2:
+            eff_screen_size = (int(p_sz[0]), int(p_sz[1]))
+
     payload = {
         "serial": serial,
-        "display_id": int(display_id or 0),
+        "display_id": eff_display,
+        "state_id": eff_state_id,
+        "timestamp": now,
+        "fg_pkg": eff_fg_pkg,
+        "screen_size": [eff_screen_size[0], eff_screen_size[1]] if eff_screen_size else None,
+        "stream_frame_id": stream_frame_id,
         "count": len(elements),
         "elements": [asdict(e) for e in elements],
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    snap = StateSnapshot(
+        state_id=eff_state_id,
+        timestamp=now,
+        serial=serial,
+        session=norm_session,
+        display_id=eff_display,
+        fg_pkg=eff_fg_pkg,
+        screen_size=eff_screen_size,
+        stream_frame_id=stream_frame_id,
+        pinned_frame=pinned_frame,
+        elements=list(elements),
+    )
+    with _STATE_RING_LOCK:
+        ring = _STATE_RING.setdefault(scope, collections.OrderedDict())
+        ring[eff_state_id] = snap
+        ring.move_to_end(eff_state_id)
+        while len(ring) > _STATE_RING_MAX:
+            ring.popitem(last=False)
+
     return path
+
+
+def _parse_elements_from_raw(raw_elements: Any) -> list[UiElement]:
+    valid_fields = UiElement.__dataclass_fields__.keys()
+    return [
+        UiElement(**{k: v for k, v in item.items() if k in valid_fields})
+        for item in (raw_elements or [])
+        if isinstance(item, dict)
+    ]
+
+
+def _load_disk_state_snapshot(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[StateSnapshot]:
+    path = cache_path_for(serial, session=session, display_id=display_id)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    _, norm_session, eff_display = _state_scope(serial, session=session, display_id=display_id)
+    elements = _parse_elements_from_raw(raw.get("elements", []))
+    raw_sz = raw.get("screen_size")
+    screen_size = (
+        (int(raw_sz[0]), int(raw_sz[1]))
+        if isinstance(raw_sz, (list, tuple)) and len(raw_sz) == 2
+        else None
+    )
+    try:
+        ts = float(raw["timestamp"]) if raw.get("timestamp") is not None else path.stat().st_mtime
+    except Exception:
+        ts = time.time()
+    return StateSnapshot(
+        state_id=str(raw.get("state_id") or ""),
+        timestamp=ts,
+        serial=str(raw.get("serial") or serial),
+        session=norm_session,
+        display_id=int(raw.get("display_id") if raw.get("display_id") is not None else eff_display),
+        fg_pkg=raw.get("fg_pkg") or infer_fg_pkg_from_elements(elements),
+        screen_size=screen_size,
+        stream_frame_id=raw.get("stream_frame_id") or None,
+        pinned_frame=None,
+        elements=elements,
+    )
+
+
+def get_state_snapshot(
+    serial: str,
+    state_id: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[StateSnapshot]:
+    """Look up a specific `StateSnapshot` by `state_id` from `_STATE_RING`, falling back to disk JSON cache."""
+    if not state_id:
+        return None
+    scope = _state_scope(serial, session=session, display_id=display_id)
+    with _STATE_RING_LOCK:
+        ring = _STATE_RING.get(scope)
+        if ring is not None:
+            hit = ring.get(state_id)
+            if hit is not None:
+                return hit
+    disk_snap = _load_disk_state_snapshot(serial, session=session, display_id=display_id)
+    if disk_snap is not None and disk_snap.state_id == state_id:
+        return disk_snap
+    return None
+
+
+def get_latest_state_snapshot(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[StateSnapshot]:
+    """Return the most recent `StateSnapshot` from `_STATE_RING` or disk JSON cache."""
+    scope = _state_scope(serial, session=session, display_id=display_id)
+    with _STATE_RING_LOCK:
+        ring = _STATE_RING.get(scope)
+        if ring:
+            return next(reversed(ring.values()))
+    return _load_disk_state_snapshot(serial, session=session, display_id=display_id)
+
+
+def clear_state_ring(serial: Optional[str] = None) -> None:
+    """Clear in-memory `_STATE_RING` entries (all devices or a specific `serial`)."""
+    with _STATE_RING_LOCK:
+        if serial is None:
+            _STATE_RING.clear()
+        else:
+            for key in [k for k in _STATE_RING if k[0] == serial]:
+                _STATE_RING.pop(key, None)
 
 
 def load_tree_cache(
@@ -1098,8 +1334,7 @@ def load_tree_cache(
     if not path.exists():
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
-    valid_fields = UiElement.__dataclass_fields__.keys()
-    return [UiElement(**{k: v for k, v in item.items() if k in valid_fields}) for item in raw.get("elements", [])]
+    return _parse_elements_from_raw(raw.get("elements", []))
 
 
 def find_cached_element(
@@ -1112,3 +1347,26 @@ def find_cached_element(
         if elem.index == index:
             return elem
     return None
+
+
+def find_cached_element_with_state(
+    serial: str,
+    index: int,
+    *,
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> tuple[Optional[UiElement], Optional[StateSnapshot]]:
+    """Find cached element by index, optionally bound to an explicit `state_id` snapshot."""
+    if state_id:
+        snap = get_state_snapshot(serial, state_id, session=session, display_id=display_id)
+        if snap is None:
+            return (None, None)
+        for elem in snap.elements:
+            if elem.index == index:
+                return (elem, snap)
+        return (None, snap)
+
+    elem = find_cached_element(serial, index, session=session, display_id=display_id)
+    snap = get_latest_state_snapshot(serial, session=session, display_id=display_id)
+    return (elem, snap)

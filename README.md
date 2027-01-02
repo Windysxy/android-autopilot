@@ -26,7 +26,8 @@
 | **SoM（Set-of-Mark）编号截图** | 遇到没有文字标签的图标或自绘页面时，自动截一张小图并在每个可点击区域画上 `#1`、`#2` 编号框，AI 直接报编号点击，不用自己算像素坐标。 |
 | **`daemon` 常驻进程** | 在电脑后台保持一条与手机的持久连接。开启后，每次执行普通 `aap` 命令都不用重新初始化连接，还可以附带开启一条低开销的后台视频流（`--stream`），把最新画面缓存在内存里供截屏、静帧等待和录屏直接复用。 |
 | **MAD（平均绝对差）与 ROI（关注区域）** | 把两张图缩成 `48×48` 灰度图后逐像素算平均差值叫 MAD，用来快速判断画面停稳了没有或有没有闪烁；ROI 指只截取屏幕里的一块区域（例如点击点附近的小方框）来比对，避免被页面别处的动画或视频干扰。 |
-| **TOCTOU 防误点校验** | Time-Of-Check to Time-Of-Use，指“刚看完图决定点这里”到“命令真正发到手机上”的几百毫秒里，屏幕突然弹出广告或切走了页面。给 `click` 传 `--guard-ref` 后，点之前会复查目标小区域和前台应用，有变化就立刻取消点击。 |
+| **TOCTOU 防误点校验与状态令牌（`--state`）** | Time-Of-Check to Time-Of-Use，指“刚看完界面决定点这里”到“命令真正发到手机上”的几百毫秒里，屏幕突然弹出广告或切走了页面。`tree`/`observe` 会附带状态编号 `[state=st_xxxxxxxx]`，传给 `click --state` 后会先核对画面有没有变、有没有被新弹窗挡住，有异常就立刻中止点击；截图操作也可以传 `--guard-ref` 做局部像素比对。 |
+| **宿主机安全策略（`DaemonPolicy`）** | 启动 `aap daemon --policy policy.json` 时冻结在后台守护进程里的只读防呆规则（允许操作的包名、只读保护应用、禁止点击的敏感按钮关键词），用来防止页面里的恶意文字诱导 AI 误点高危按钮或跨应用误操作。 |
 | **Agent Skills（`SKILL.md`）** | 写给 Claude Code、Cursor、Gemini CLI 等 AI 助手看的操作说明书，装上后 AI 就知道什么时候该调用哪些 `aap` 命令。 |
 
 ---
@@ -112,10 +113,16 @@ ln -s /path/to/android-autopilot/skills/android-ai-friendly ~/.gemini/config/ski
   - `aap daemon start` 会在后台起一个常驻服务，开启后平时敲的任何单条 `aap` 命令都会自动复用这条热连接，5 步操作的耗时从 4.92 秒压到 **1.56 秒**。加上 `--stream`（或用 `aap daemon stream start|stop|status` 单独管理）后，后台直接使用内置的 `scrcpy-server` 5.0.1（无须本机另装 `scrcpy`，不可用时自动退回 `adb screenrecord`）加 `ffmpeg` 维持低码率视频流与高速控制通道，把最新一帧和最近 16 帧的 `frame_id` 存在内存里；没装 `ffmpeg` 时自动退回原有截屏流程。`aap daemon status --check` 运行中返回退出码 `0`，已停止返回 `1`（同时显示 `control_ready`、活跃视频流和录屏）。
   - 新增全局 `-S / --session <名称>`（或环境变量 `AAP_SESSION`），按会话隔离守护进程套接字、界面树缓存和录屏状态，方便多任务并行调试互不串台。
   - `aap batch` 可以把多条指令打包在一次进程里连续跑完（内置轻量 `sleep <秒数>` 步骤，某步失败中断时顺带回传当前前台页面，省去回查），结束时自动汇总本批产生的所有截图路径（`snapshots`）和总耗时。JSON 步骤支持 `fallbacks` 备选数组（主选择器失败时自动按顺序尝试备选步骤并标记 `fallback_used`），并支持 `--stop-on-opaque` 在遇到自绘界面时立刻中止并附带截图。
-- **画面停稳等待、防误点校验与写互斥锁（`--wait-stable` / `--guard-ref` / `device_busy`）**：
-  - `click`、`swipe` 和 `wait` 新增 `--wait-stable`（配合 `--roi x,y,w,h`、`--max-ms 850`、`--mad-threshold 1.5` 和 `-o <路径>`），通过比对相邻帧的 `48×48` 灰度 MAD 判断转场动画有没有播完，停稳后立刻返回并可直接保存停稳那一帧，不再多截一次图；视频流存活且屏幕静止不出新帧时会直接判定停稳，不会误触发 `adb screencap` 回退。
-  - `aap click` 新增 `--guard-ref <frame_id|图片路径>`、`--roi-radius`（默认 `0.08`）、`--guard-threshold`（默认 `8.0`）、`--on-change-out <路径>` 和 `--guard-pkg/--guard-app <包名>`。点击前会核对前台应用和点击点附近小区域（ROI）的画面变化（背景播视频不影响静态按钮），一旦发现弹窗遮挡或页面切走就中止点击并返回 `guard_roi_changed` 或 `guard_fg_app_changed`。
-  - 所有会修改手机界面的写操作（`click`、`swipe`、`type`、`key`、`open`、`scroll-to`）自带按设备隔离的跨进程互斥锁（同线程嵌套调用可重入，不会自锁），防止多个子 Agent 同时往同一台手机发点击互相踩踏；等锁超时（默认 `10s`，可用 `AAP_LOCK_TIMEOUT` 调整）返回 `device_busy`。
+- **画面停稳等待、状态预检、坐标换算与批处理熔断（`--wait-stable` / `--state` / `--space` / `device_busy`）**：
+  - `click`、`swipe` 和 `wait` 支持 `--wait-stable`（配合 `--roi x,y,w,h`、`--max-ms 850`、`--mad-threshold 1.5` 和 `-o <路径>`），通过比对相邻帧的 `48×48` 灰度 MAD 判断转场动画有没有播完，停稳后立刻返回并可直接保存停稳那一帧。
+  - `tree` 与 `observe` 首行自动输出状态编号 `[state=st_xxxxxxxx]` 并在后台固定保存对应画面帧。`click --index N --state st_xxxxxxxx` 在开启 `--stream` 时会先用内存帧比对（通常在 20ms 以内且不用重新连 `uiautomator2`），发现旋转直接拒绝，发现局部变化才按需重抓界面树检查新窗口遮挡（`blocked_by_new_window`）和位置漂移（小幅偏移自动跟随，超容差返回 `stale_state_ref`）。
+  - `click --xy`、`type --xy`、`swipe --from/--to` 统一支持 `--space screen|capture`：如果 AI 是从 `540px` 压缩截图上读出来的坐标，传 `--space capture` 会自动按当前设备和会话对应的屏幕比例换算成真实物理像素，避免在高分平板上点偏或滑短。
+  - 与 `daemon` 通信采用两阶段握手（`protocol: 2`）：写操作一旦已派发出去后发生断连或超时，客户端不再静默重跑（防止表单重复提交或开关反复切换），而是直接返回 `uncertain_action_outcome`（退出码 `2`）。在 `aap batch` 中，无论文本还是 JSON 模式，一旦某步命中页面切走、状态过期、新窗口遮挡或策略拦截，都会立刻跳过该步 `fallbacks` 并中止后续步骤。
+  - 所有会修改手机界面的写操作自带按设备隔离的跨进程互斥锁（同线程嵌套调用可重入），防止多个子 Agent 同时往同一台手机发点击互相踩踏；等锁超时返回 `device_busy`。
+- **完工健康核验与宿主机只读安全策略（`aap verify` / `daemon start --policy`）**：
+  - 新增 `aap verify --pkg <包名>` 与 `aap batch --verify-pkg <包名>`：用手机本地时钟记录检查点和进程 PID，操作结束后扫描 `main`、`system`、`crash` 三个日志缓冲区，只检查检查点之后的新崩溃和无响应（ANR，即 Application Not Responding），能准确区分正常的冷启动与崩溃后系统自动重启换 PID，同时附上实时界面校验和录屏画面异常计数（黑屏、白屏、单帧闪烁）。
+  - 新增 `aap daemon start --policy <policy.json>`，在后台守护进程启动时冻结一份只读防呆规则（`allow_pkgs` 允许操作的包名白名单、`readonly_pkgs` 只读保护应用、`block_labels` 禁止点击的高危按钮关键词，覆盖语义点击、编号点击、`scroll-to --click`、`key enter`、输入和裸坐标点击），客户端无法用环境变量覆盖。
+  - **信任边界说明**：`aap` 不引入 Docker 等容器沙箱。`DaemonPolicy` 的定位是**面向正常通过 `aap` 工具链操作的 AI 助手的在 aap 工具链路内的防呆与防界面提示词注入门禁**（防止页面文字诱导误点高危按钮或跨应用误操作）；如果调用方本身拥有同一台电脑的任意 Shell 权限，OS 级别的进程隔离仍由宿主编程助手自身的沙箱负责。
 - **分流录屏、操作轨迹标注与离线异常检测（`aap record`）**：
   - 支持 `aap record start|stop|status|analyze`。如果后台已经开了 `--stream` 视频流，`record start` 直接从内存帧槽分流写 MP4，同时实时统计页面切换次数、单帧闪烁、纯黑帧和纯白帧（要求亮度均值大于 248 且标准差小于 4，避免把正常的浅色白底页面误报成白屏），整个检测只靠本地像素计算，不消耗大模型视觉 Token；没开后台视频流时自动退回 `scrcpy --record`（或 `adb shell screenrecord`）。
   - 给 `aap record start` 加上 `--annotate` 后，录屏结束时会自动离线把点击波纹、控件框、防误点拦截框以及闪屏/黑屏徽章烧录到 MP4 里（在 `daemon` 释放执行锁后离线转码，不阻塞后续操作）。已有的 MP4 录像也可以随时跑 `aap record analyze <视频路径>` 做离线分析。
@@ -178,14 +185,17 @@ aap notifs --pkg com.example.app
 aap snap --preset agent -o /tmp/before.jpg
 aap snap --som --dump-timeout 6
 
-# 11. 防误点校验 + 画面停稳即返并存图（不再硬等 sleep 或多截一次屏）
-aap click --xy 540,1800 --guard-ref /tmp/before.jpg --on-change-out /tmp/changed.jpg --wait-stable -o /tmp/after.jpg
+# 11. 状态预检、截图坐标自动换算、防误点校验与画面停稳即返
+aap click --index 1 --state st_9c4e12ab
+aap click --xy 270,900 --space capture --guard-ref /tmp/before.jpg --on-change-out /tmp/changed.jpg --wait-stable -o /tmp/after.jpg
 aap wait --wait-stable --roi 0.0,0.1,1.0,0.8 --max-ms 850 -o /tmp/settled.jpg
 
-# 12. 提速玩法：批量执行、后台常驻 + 视频流/控制通道、会话隔离以及带标注的分流录屏
-aap batch --stop-on-opaque -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
-aap -S qa1 daemon start --stream --stream-max-size 540 --stream-fps 15
-aap -S qa1 daemon status --check # 运行中退出码 0，已停止退出码 1（同时显示 control_ready、活跃视频流和录屏）
+# 12. 提速与安全玩法：批量执行 + 完工核验、后台常驻策略门禁与带标注的分流录屏
+aap batch --verify-pkg com.example.app --stop-on-opaque -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
+aap verify --pkg com.example.app --mark
+aap verify --pkg com.example.app --text "设置"
+aap -S qa1 daemon start --stream --policy ./policy.json
+aap -S qa1 daemon status --check # 运行中退出码 0，已停止退出码 1（同时显示 control_ready、策略指纹、活跃视频流和录屏）
 aap -S qa1 record start -o /tmp/flow.mp4 --annotate
 aap -S qa1 record stop           # 自动返回页面切换、单帧闪烁、纯黑/纯白帧分析结果，并离线烧录操作标注
 aap record analyze /tmp/flow.mp4
@@ -203,23 +213,23 @@ aap prep --restore
 
 ```text
 # Android Autopilot (aap) — Compact Agent Cheat Sheet
-Global: aap [-s SERIAL] [-S SESSION] [--json] [--slow] [--no-daemon] <cmd>
+Global: aap [-s SERIAL] [-S SESSION] [-d DISPLAY] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
   tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
   observe [-i|--all-nodes] [--preset agent|fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
   state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
   snap [--som] [--preset agent|fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
 Act:
-  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
-  type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--clear] [--enter] [--restore-ime|--keep-ime]
-  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--id ID|--index N] [--wait-stable] [-o PATH]
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--state ST] [--space screen|capture] [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
+  type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--state ST] [--space screen|capture] [--clear] [--enter] [--restore-ime|--keep-ime]
+  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--state ST] [--space screen|capture] [--id ID|--index N] [--wait-stable] [-o PATH]
   scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--scale R] [--duration-ms MS] [--click]
   key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
-Wait, Record & Batch:
+Wait, Verify, Record & Batch:
   wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG|--wait-stable) [--roi x,y,w,h] [--settle] [-o PATH]
-  record (start [-o MP4] [--max-size 540] [--fps 20] [--annotate]|stop|status|analyze MP4)
-  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
-Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream]|stream|status [--check]|stop)
+  verify --pkg PKG [--mark|--since-state ST] [--text T|--id ID|--label L] | record (start [-o MP4] [--annotate]|stop|status|analyze MP4)
+  batch -c 'cmd1; sleep 0.3; cmd2' [--verify-pkg PKG] [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
+Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream] [--policy FILE]|stream|status [--check]|stop)
 Env: ANDROID_SERIAL, AAP_SESSION, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720
 ```
 

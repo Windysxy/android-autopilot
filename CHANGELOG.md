@@ -2,6 +2,26 @@
 
 All notable changes to `android-autopilot` will be documented in this file.
 
+## [0.6.0] - 2027-01-02
+
+### Added & Improved
+- **写操作防重复触发与非交互终端修复（`protocol: 2` 两阶段握手 + 非 TTY `batch` 路由）**：
+  - `entrypoint.py` 与 `daemon.py` 新增向后兼容的 `protocol: 2` 两阶段握手：守护进程拿到执行锁、确认客户端仍在等待（非阻塞 `MSG_PEEK` 探活，避免排队期间已断开的客户端留下“幽灵点击”）后，先回传 `{"phase":"dispatched"}` 再执行命令；未声明 `protocol: 2` 的旧客户端和 `send_daemon_request` 仍完全兼容。
+  - 一旦点击、输入、滑动、按键等写操作已进入 `dispatched` 阶段后发生连接断开或超时，`entrypoint.py` 严禁在本地静默重跑，直接返回 `uncertain_action_outcome` 并以退出码 `2` 结束，提醒先重新查看页面状态；查询类只读命令（含 `record status`/`record analyze`）或尚未派发的命令仍安全退回本地执行。
+  - 修复在 Claude Code、Cursor、Gemini CLI、Antigravity 等非交互终端（`stdin` 不是 TTY）里执行 `aap batch -c` / `aap batch -f` 时错误绕过 `daemon` 的问题，现在只有真正需要从标准输入读管道的 `batch -` 才走本地执行。
+- **批处理文本/JSON 双模硬熔断（`aap batch`）**：修复默认文本模式下拿不到拦截错误码以及 `fallbacks` 绕过守卫继续尝试的问题。`cli.py` 与 `batch.py` 现通过线程局部槽加文本正则双通道提取错误码；只要命中前台切换（`guard_fg_app_changed`）、点击区域变化（`guard_roi_changed`）、页面状态过期（`stale_state_ref`）、新窗口遮挡（`blocked_by_new_window`）、策略拦截（`blocked_by_pkg_policy` / `blocked_by_label_policy`）、结果不确定（`uncertain_action_outcome`）或设备锁超时（`device_busy`），会立即跳过该步 `fallbacks` 并无视 `--continue-on-error` 熔断后续步骤，返回 `aborted_speculative_tail=True`。
+- **绑定页面状态的点击预检（`--state` + `_STATE_RING` 固定帧引用）**：
+  - `aap tree` 与 `aap observe` 现在无需额外调用 `adb`，直接从已解析的界面树推断前台应用并生成状态编号 `[state=st_xxxxxxxx]`，在守护进程内存中通过按 `(serial, session, display_id)` 分区的 16 槽 `_STATE_RING` 固定保存观测瞬间的视频帧引用（解决 `FrameSlot` 16 帧环形队列在 1 秒多后滚出旧帧的问题）。
+  - 给 `click`、`type`、`swipe` 传入 `--state st_xxxxxxxx` 后，开启 `--stream` 时先走内存快路径（比对帧号 → 全图 `48×48` 灰度差 → 点击点局部区域灰度差，全程不连接 `uiautomator2`，横竖屏翻转直接拦截）；仅在未开流或局部画面已变化时才按需连接 `uiautomator2` 抓树，检测新窗口遮挡（`blocked_by_new_window`）并在屏幕自适应容差内自动跟随轻微偏移，超容差或元素消失返回 `stale_state_ref`。
+- **统一的截图坐标空间自动换算（`--space screen|capture`）**：为 `click --xy`、`type --xy` 和 `swipe --from/--to` 统一增加 `--space screen|capture`，按 `(serial, session, display_id)` 分区查找最近一次压缩截图与物理屏幕尺寸，在动作入口一次性完成换算（避免 `type` 内部调用 `click` 时二次缩放），越界返回 `coordinate_out_of_bounds`；在平板高分屏上误传压缩图坐标但未加 `--space capture` 时自动给出 `coord_space_warning` 提示。
+- **跨重启崩溃核验与完工凭据（`aap verify` / `aap batch --verify-pkg`）**：
+  - 新增 `aap verify --pkg <包名>`（支持 `--mark` 打检查点、`--since-state` 锚定时间窗以及 `--text`/`--id`/`--label` 界面断言）与 `aap batch --verify-pkg <包名>`。
+  - 通过单条设备端命令 `date +%s.%N; pidof <pkg>` 记录手机本地时钟与进程 PID 列表，扫描 `adb logcat -b main,system,crash -d -v epoch *:E` 三个缓冲区并只统计检查点之后的新日志，准确区分正常冷启动（`cold_started=True`）和崩溃后自动重启换 PID（`pid_restarted=True`），同时汇总 `RecordManager` 刚结束或进行中的录屏画面异常统计（`black_frame_count`、`white_frame_count`、`flash_count`）。
+- **宿主机只读安全策略门禁（`DaemonPolicy` / `aap daemon start --policy`）**：
+  - 新增 `policy.py` 与 `aap daemon start --policy <policy.json>`（也支持启动前在宿主机环境设置 `AAP_POLICY_FILE` / `AAP_ALLOW_PKGS` / `AAP_READONLY_PKGS` / `AAP_BLOCK_LABELS`）。策略在守护进程启动时冻结为只读对象，客户端无法通过环境变量覆盖或清空；若同会话守护进程已带着不同策略在运行，`daemon start --policy` 会拒绝复用并返回 `daemon_policy_mismatch`。
+  - 全面封堵绕过路径：修复 `perform_type` 忽略点击拦截返回值继续输入回车的问题；`block_labels` 同时覆盖按标签/编号点击、`scroll-to --click` 和裸 `click --xy`（结合帧稳定判定复用最多 15 秒内存界面树反查按钮文字，画面变动时自动抓实时树）；`readonly_pkgs` 同步拦截 `type --enter`、`key enter` 等提交按键（支持 `allow_search_input` 放行搜索框）；`allow_pkgs` 覆盖 `click`、`type`、`swipe`、`key`（支持 `allow_escape_keys` 放行返回键）、`scroll-to` 和 `open`。被拦截事件自动记入录屏并在 `--annotate` 下烧录红色拦截框。
+- **全局多屏参数（`-d / --display`）**：为 `aap` 顶层命令新增 `-d / --display <ID>` 并透传至界面树抓取、前台应用检查、点击、输入、滑动、核验和批处理链路。
+
 ## [0.5.0] - 2027-01-02
 
 ### Added & Improved

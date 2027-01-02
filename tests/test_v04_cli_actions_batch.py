@@ -770,7 +770,7 @@ def test_batch_extract_step_snapshots_ignores_record_mp4_and_plugin_versions_mat
     repo_root = Path(__file__).resolve().parent.parent
     plugin_json = json.loads((repo_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     market_json = json.loads((repo_root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.6.0"
     assert plugin_json["version"] == __version__
     assert market_json["version"] == __version__
     assert market_json["plugins"][0]["version"] == __version__

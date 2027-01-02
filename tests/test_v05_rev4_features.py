@@ -921,4 +921,4 @@ def test_cli_daemon_status_shows_control_ready_and_agent_help_updated(monkeypatc
     assert "-S SESSION" in AGENT_CHEAT_SHEET
     assert "--annotate" in AGENT_CHEAT_SHEET
     assert "AAP_SESSION" in AGENT_CHEAT_SHEET
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.6.0"

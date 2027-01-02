@@ -5,7 +5,10 @@ import hashlib
 import inspect
 import io
 import json
+import os
+import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -18,11 +21,15 @@ if TYPE_CHECKING:
 from .actions import dump_ui_tree_detailed
 from .device import capture_screencap_adb, get_cached_fg_app, get_cached_window_size
 from .diagnostics import is_solid_black_image
+from .entrypoint import normalize_session_name
 from .stream import FrameData, get_stream_manager
-from .ui_tree import HierarchyTimeoutError, UiElement
-from .visual_ops import compute_mad, crop_roi, frame_fingerprint
+from .ui_tree import HierarchyTimeoutError, UiElement, get_state_snapshot
+from .visual_ops import compute_mad, crop_click_roi, crop_roi, frame_fingerprint
 
+_REF_META_LOCK = threading.Lock()
 _REF_META_CACHE: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+_LATEST_REF_BY_SCOPE: dict[tuple[str, str, int], dict[str, Any]] = {}
+_REF_META_BY_FRAME_ID: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
 _REF_META_MAX = 64
 
 PALETTE = [
@@ -96,19 +103,28 @@ def _call_dump_ui_tree_detailed(
     d: Any,
     *,
     dump_timeout: Optional[float] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Forward `dump_timeout` to `dump_ui_tree_detailed` when its signature accepts it."""
+    """Forward optional v0.3.4/v0.6 kwargs to `dump_ui_tree_detailed` when its signature accepts them."""
     try:
         sig = inspect.signature(dump_ui_tree_detailed)
         params = sig.parameters
-        accepts_dump_timeout = "dump_timeout" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_dump_timeout = "dump_timeout" in params or has_varkw
+        accepts_session = "session" in params or has_varkw
+        accepts_display_id = "display_id" in params or has_varkw
     except (TypeError, ValueError):
         accepts_dump_timeout = True
+        accepts_session = True
+        accepts_display_id = True
     if accepts_dump_timeout:
         kwargs["dump_timeout"] = dump_timeout
+    if accepts_session and session is not None:
+        kwargs["session"] = session
+    if accepts_display_id and display_id != 0:
+        kwargs["display_id"] = display_id
     return dump_ui_tree_detailed(serial, d, **kwargs)
 
 
@@ -123,17 +139,42 @@ def _ref_meta_key(path_str: str) -> str:
     return hashlib.sha1(resolved.encode("utf-8")).hexdigest()
 
 
+def _ref_scope(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> tuple[str, str, int]:
+    raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+    norm_session = normalize_session_name(raw_session)
+    return (serial, norm_session, int(display_id or 0))
+
+
+def _scope_ref_meta_path(serial: str, norm_session: str, display_id: int) -> Path:
+    safe_serial = re.sub(r"[^A-Za-z0-9_.-]", "_", serial)
+    parts = ["scope", safe_serial]
+    if norm_session:
+        parts.append(norm_session)
+    if display_id != 0:
+        parts.append(f"d{display_id}")
+    return _ref_meta_dir() / f"{'-'.join(parts)}.json"
+
+
 def save_ref_meta(
     path_str: str,
-    *,
     screen_size: Optional[tuple[int, int]] = None,
     output_size: Optional[tuple[int, int]] = None,
+    *,
     fg_app: Optional[str] = None,
     frame_id: Optional[str] = None,
     serial: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     """Store lightweight screenshot metadata in a dedicated temp cache (no sidecars in output dirs)."""
     resolved = str(Path(path_str).expanduser().resolve())
+    raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+    norm_session = normalize_session_name(raw_session)
+    eff_display = int(display_id or 0)
     meta: dict[str, Any] = {
         "path": resolved,
         "screen_size": [int(screen_size[0]), int(screen_size[1])] if screen_size else None,
@@ -141,38 +182,335 @@ def save_ref_meta(
         "fg_app": fg_app or None,
         "frame_id": frame_id or None,
         "serial": serial or None,
+        "session": norm_session,
+        "display_id": eff_display,
         "timestamp": time.time(),
     }
     key = _ref_meta_key(resolved)
-    _REF_META_CACHE[key] = meta
-    _REF_META_CACHE.move_to_end(key)
-    while len(_REF_META_CACHE) > _REF_META_MAX:
-        _REF_META_CACHE.popitem(last=False)
+    with _REF_META_LOCK:
+        _REF_META_CACHE[key] = meta
+        _REF_META_CACHE.move_to_end(key)
+        while len(_REF_META_CACHE) > _REF_META_MAX:
+            _REF_META_CACHE.popitem(last=False)
+        if serial:
+            _LATEST_REF_BY_SCOPE[(serial, norm_session, eff_display)] = meta
+        if frame_id:
+            _REF_META_BY_FRAME_ID[frame_id] = meta
+            _REF_META_BY_FRAME_ID.move_to_end(frame_id)
+            while len(_REF_META_BY_FRAME_ID) > _REF_META_MAX:
+                _REF_META_BY_FRAME_ID.popitem(last=False)
     try:
-        (_ref_meta_dir() / f"{key}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        serialized = json.dumps(meta, ensure_ascii=False)
+        (_ref_meta_dir() / f"{key}.json").write_text(serialized, encoding="utf-8")
+        if serial:
+            _scope_ref_meta_path(serial, norm_session, eff_display).write_text(serialized, encoding="utf-8")
     except OSError:
         pass
     return meta
 
 
-def load_ref_meta(path_str: str) -> Optional[dict[str, Any]]:
-    """Retrieve cached metadata (`screen_size`, `fg_app`, `frame_id`) for a saved snapshot path."""
-    resolved = str(Path(path_str).expanduser().resolve())
+def load_ref_meta(ref: str) -> Optional[dict[str, Any]]:
+    """Retrieve cached metadata (`screen_size`, `output_size`, `fg_app`, `frame_id`) by `frame_id` or path."""
+    if not ref:
+        return None
+    with _REF_META_LOCK:
+        by_fid = _REF_META_BY_FRAME_ID.get(ref)
+        if by_fid is not None:
+            return by_fid
+
+    resolved = str(Path(ref).expanduser().resolve())
     key = _ref_meta_key(resolved)
-    cached = _REF_META_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _REF_META_LOCK:
+        cached = _REF_META_CACHE.get(key)
+        if cached is not None:
+            return cached
     meta_file = _ref_meta_dir() / f"{key}.json"
     if not meta_file.is_file():
         return None
     try:
         data = json.loads(meta_file.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            _REF_META_CACHE[key] = data
+            with _REF_META_LOCK:
+                _REF_META_CACHE[key] = data
+                _REF_META_CACHE.move_to_end(key)
+                while len(_REF_META_CACHE) > _REF_META_MAX:
+                    _REF_META_CACHE.popitem(last=False)
             return data
     except Exception:
         pass
     return None
+
+
+def get_latest_ref_meta(
+    serial: str,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[dict[str, Any]]:
+    """Return the latest saved capture metadata scoped to `(serial, session, display_id)`."""
+    if not serial:
+        return None
+    scope = _ref_scope(serial, session=session, display_id=display_id)
+    with _REF_META_LOCK:
+        hit = _LATEST_REF_BY_SCOPE.get(scope)
+        if hit is not None:
+            return hit
+    scope_file = _scope_ref_meta_path(*scope)
+    if not scope_file.is_file():
+        return None
+    try:
+        data = json.loads(scope_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            with _REF_META_LOCK:
+                _LATEST_REF_BY_SCOPE[scope] = data
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def clear_ref_meta_cache(serial: Optional[str] = None) -> None:
+    """Clear in-memory reference metadata caches (all or for a specific `serial`)."""
+    with _REF_META_LOCK:
+        if serial is None:
+            _REF_META_CACHE.clear()
+            _LATEST_REF_BY_SCOPE.clear()
+            _REF_META_BY_FRAME_ID.clear()
+        else:
+            for k in [k for k, v in _REF_META_CACHE.items() if v.get("serial") == serial]:
+                _REF_META_CACHE.pop(k, None)
+            for k in [k for k in _LATEST_REF_BY_SCOPE if k[0] == serial]:
+                _LATEST_REF_BY_SCOPE.pop(k, None)
+            for k in [k for k, v in _REF_META_BY_FRAME_ID.items() if v.get("serial") == serial]:
+                _REF_META_BY_FRAME_ID.pop(k, None)
+
+
+def _valid_size_pair(val: Any) -> Optional[tuple[int, int]]:
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            w, h = int(val[0]), int(val[1])
+            if w > 0 and h > 0:
+                return (w, h)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def resolve_input_coords(
+    x: int,
+    y: int,
+    *,
+    space: str = "screen",
+    guard_ref: Optional[str] = None,
+    state_id: Optional[str] = None,
+    serial: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+    screen_size: Optional[tuple[int, int]] = None,
+) -> dict[str, Any]:
+    """Validate and (when `space == 'capture'`) scale input coordinates into physical screen space."""
+    eff_space = (space or "screen").strip().lower()
+    if eff_space not in ("screen", "capture"):
+        return {
+            "ok": False,
+            "blocked": True,
+            "error_code": "coordinate_out_of_bounds",
+            "message": f"Unsupported coordinate space {space!r}; expected 'screen' or 'capture'.",
+        }
+
+    caller_screen = _valid_size_pair(screen_size)
+    eff_display = int(display_id or 0)
+
+    if eff_space == "capture":
+        out_sz: Optional[tuple[int, int]] = None
+        scr_sz: Optional[tuple[int, int]] = None
+
+        # 1) guard_ref via load_ref_meta or live StreamManager frame_id
+        if guard_ref:
+            meta = load_ref_meta(guard_ref)
+            if meta is not None:
+                out_sz = _valid_size_pair(meta.get("output_size"))
+                scr_sz = _valid_size_pair(meta.get("screen_size"))
+            if out_sz is None:
+                hit = get_stream_manager().get_frame_by_id(guard_ref)
+                if hit is not None:
+                    _, frm = hit
+                    out_sz = _valid_size_pair((frm.width, frm.height))
+                    if scr_sz is None:
+                        scr_sz = _valid_size_pair(frm.screen_size)
+
+        # 2) state_id via ui_tree.get_state_snapshot(...).pinned_frame
+        if out_sz is None and state_id and serial:
+            snap = get_state_snapshot(serial, state_id, session=session, display_id=eff_display)
+            if snap is not None:
+                if scr_sz is None:
+                    scr_sz = _valid_size_pair(snap.screen_size)
+                pf = snap.pinned_frame
+                if pf is not None:
+                    out_sz = _valid_size_pair((getattr(pf, "width", 0), getattr(pf, "height", 0)))
+                    if scr_sz is None:
+                        scr_sz = _valid_size_pair(getattr(pf, "screen_size", None))
+
+        # 3) latest ref meta for (serial, session, display_id)
+        if out_sz is None and serial:
+            latest_meta = get_latest_ref_meta(serial, session=session, display_id=eff_display)
+            if latest_meta is not None:
+                out_sz = _valid_size_pair(latest_meta.get("output_size"))
+                if scr_sz is None:
+                    scr_sz = _valid_size_pair(latest_meta.get("screen_size"))
+
+        # 4) active StreamManager latest frame
+        if out_sz is None and serial:
+            slot = get_stream_manager().get_slot(serial)
+            if slot is not None:
+                latest_frame = slot.get_latest(allow_stale_if_alive=True)
+                if latest_frame is not None:
+                    out_sz = _valid_size_pair((latest_frame.width, latest_frame.height))
+                    if scr_sz is None:
+                        scr_sz = _valid_size_pair(latest_frame.screen_size)
+
+        if scr_sz is None:
+            fallback_scr = caller_screen or (
+                _valid_size_pair(get_cached_window_size(serial, display_id=eff_display)) if serial else None
+            )
+            if fallback_scr is not None and out_sz is not None:
+                scr_sz = _sync_screen_size_orientation(out_sz, fallback_scr)
+            else:
+                scr_sz = fallback_scr
+
+        if out_sz is None or scr_sz is None:
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "missing_capture_meta",
+                "message": (
+                    "Cannot resolve --space capture coordinates: missing capture output_size or screen_size metadata "
+                    "(capture a snapshot first or pass --guard-ref / --state)."
+                ),
+            }
+
+        ow, oh = out_sz
+        sw, sh = scr_sz
+        if not (0 <= x <= ow and 0 <= y <= oh):
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "coordinate_out_of_bounds",
+                "message": f"Capture coordinate ({x}, {y}) is out of bounds for capture size {ow}x{oh}.",
+            }
+
+        phys_x = min(sw - 1, max(0, int(round(x * sw / float(ow)))))
+        phys_y = min(sh - 1, max(0, int(round(y * sh / float(oh)))))
+        return {
+            "ok": True,
+            "x": phys_x,
+            "y": phys_y,
+            "converted": (ow, oh) != (sw, sh) or phys_x != x or phys_y != y,
+            "space": "capture",
+            "warning": None,
+            "output_size": [ow, oh],
+            "screen_size": [sw, sh],
+        }
+
+    # space == "screen"
+    if caller_screen is not None:
+        sw, sh = caller_screen
+        if not (0 <= x < sw and 0 <= y < sh):
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "coordinate_out_of_bounds",
+                "message": f"Screen coordinate ({x}, {y}) is out of bounds for screen size {sw}x{sh}.",
+            }
+
+    warning: Optional[str] = None
+    out_sz_list: Optional[list[int]] = None
+    if caller_screen is not None and serial:
+        sw, sh = caller_screen
+        latest_meta = get_latest_ref_meta(serial, session=session, display_id=eff_display)
+        if latest_meta is not None:
+            out_sz = _valid_size_pair(latest_meta.get("output_size"))
+            if out_sz is not None:
+                ow, oh = out_sz
+                out_sz_list = [ow, oh]
+                if min(sw, sh) >= 1440 and max(ow, oh) <= 720 and 0 <= x < ow and 0 <= y < oh:
+                    warning = (
+                        f"coord_space_warning: ({x}, {y}) falls within recent downscaled capture ({ow}x{oh}) "
+                        f"on a {sw}x{sh} screen; if coordinates were read from a screenshot, pass `--space capture`."
+                    )
+
+    return {
+        "ok": True,
+        "x": int(x),
+        "y": int(y),
+        "converted": False,
+        "space": "screen",
+        "warning": warning,
+        "output_size": out_sz_list,
+        "screen_size": [caller_screen[0], caller_screen[1]] if caller_screen is not None else None,
+    }
+
+
+def evaluate_state_frame_stability(
+    pinned_frame: Any,
+    latest_frame: Any,
+    cx: int,
+    cy: int,
+    screen_size: tuple[int, int],
+    *,
+    roi_radius: float = 0.08,
+    roi_mad_threshold: float = 8.0,
+    full_mad_threshold: float = 1.0,
+) -> dict[str, Any]:
+    """Tier-A progressive frame stability check (rotation -> frame_id -> full_mad -> click ROI MAD)."""
+    pw = int(getattr(pinned_frame, "width", 0) or 0)
+    ph = int(getattr(pinned_frame, "height", 0) or 0)
+    lw = int(getattr(latest_frame, "width", 0) or 0)
+    lh = int(getattr(latest_frame, "height", 0) or 0)
+    if pw > 0 and ph > 0 and lw > 0 and lh > 0 and pw != ph and lw != lh:
+        if (pw > ph) != (lw > lh):
+            return {"stable": False, "tier": "rotated", "rotated": True, "mad": None}
+
+    p_fid = getattr(pinned_frame, "frame_id", None)
+    l_fid = getattr(latest_frame, "frame_id", None)
+    if p_fid is not None and p_fid == l_fid:
+        return {"stable": True, "tier": "frame_id", "mad": 0.0}
+
+    def _get_fp48(frm: Any) -> Optional[bytes]:
+        fn48 = getattr(frm, "get_fingerprint_48", None)
+        if callable(fn48):
+            return fn48()
+        fn = getattr(frm, "get_fingerprint", None)
+        if callable(fn):
+            return fn()
+        return getattr(frm, "fingerprint_48", None)
+
+    fp1 = _get_fp48(pinned_frame)
+    fp2 = _get_fp48(latest_frame)
+    full_mad: Optional[float] = None
+    if fp1 is not None and fp2 is not None and len(fp1) == len(fp2) and len(fp1) > 0:
+        full_mad = compute_mad(fp1, fp2)
+        if full_mad <= float(full_mad_threshold):
+            return {"stable": True, "tier": "full_mad", "mad": round(full_mad, 3)}
+
+    def _decode_pil(frm: Any) -> Image.Image:
+        to_pil_fn = getattr(frm, "to_pil", None)
+        if callable(to_pil_fn):
+            return to_pil_fn()
+        img = Image.open(io.BytesIO(frm.jpeg_bytes))
+        img.load()
+        return img
+
+    img1 = _decode_pil(pinned_frame)
+    img2 = _decode_pil(latest_frame)
+    roi1, _ = crop_click_roi(img1, int(cx), int(cy), screen_size=screen_size, roi_radius=roi_radius)
+    roi2, _ = crop_click_roi(img2, int(cx), int(cy), screen_size=screen_size, roi_radius=roi_radius)
+    roi_mad = compute_mad(frame_fingerprint(roi1), frame_fingerprint(roi2))
+    return {
+        "stable": roi_mad <= float(roi_mad_threshold),
+        "tier": "roi_mad",
+        "mad": round(roi_mad, 3),
+        "full_mad": round(full_mad, 3) if full_mad is not None else None,
+    }
 
 
 def save_pil_image(
@@ -185,6 +523,8 @@ def save_pil_image(
     fg_app: Optional[str] = None,
     frame_id: Optional[str] = None,
     serial: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> tuple[str, tuple[int, int]]:
     """Downscale (if larger than `max_width`), save PIL image, and persist ref metadata."""
     dest = Path(output_path).expanduser().resolve()
@@ -206,6 +546,8 @@ def save_pil_image(
         fg_app=fg_app,
         frame_id=frame_id,
         serial=serial,
+        session=session,
+        display_id=display_id,
     )
     return str(dest), (to_save.width, to_save.height)
 
@@ -360,6 +702,9 @@ def capture_snapshot(
     precomputed_warnings: Optional[list[dict[str, str]]] = None,
     dump_timeout: Optional[float] = None,
     fg_app: Optional[str] = None,
+    *,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     img, capture_backend, stream_screen_size, frame_id, _frame_fg_pkg, frame_obj = capture_fresh_frame(serial, d)
@@ -381,6 +726,7 @@ def capture_snapshot(
     degraded = False
     error_code: Optional[str] = None
     som_elements_count = 0
+    state_id: Optional[str] = None
 
     if is_solid_black_image(img):
         warnings.append(
@@ -409,9 +755,12 @@ def capture_snapshot(
                     max_elements=150,
                     include_occluded=include_occluded,
                     dump_timeout=dump_timeout,
+                    session=session,
+                    display_id=display_id,
                 )
                 elements = tree_res["elements"]
                 warnings.extend(tree_res["warnings"])
+                state_id = tree_res.get("state_id")
             except HierarchyTimeoutError as exc:
                 degraded = True
                 error_code = exc.code
@@ -457,6 +806,8 @@ def capture_snapshot(
         fg_app=resolved_fg,
         frame_id=frame_id,
         serial=serial,
+        session=session,
+        display_id=display_id,
     )
 
     result: dict[str, Any] = {
@@ -475,6 +826,8 @@ def capture_snapshot(
     }
     if frame_id is not None:
         result["frame_id"] = frame_id
+    if state_id is not None:
+        result["state_id"] = state_id
     if error_code is not None:
         result["error_code"] = error_code
     return result
@@ -635,6 +988,9 @@ def observe_screen(
     recheck_delay_ms: int = 400,
     sleep_fn: Callable[[float], None] = time.sleep,
     dump_timeout: Optional[float] = None,
+    *,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     """Adaptive observation: returns lightweight semantic tree only when UI semantics are
     clean, and automatically attaches a downscaled JPEG/SoM screenshot when a semantic
@@ -649,6 +1005,11 @@ def observe_screen(
     t0 = time.perf_counter()
 
     def _degraded_timeout_response(exc: HierarchyTimeoutError, rechecked_flag: bool) -> dict[str, Any]:
+        snap_scope_kw: dict[str, Any] = {}
+        if session is not None:
+            snap_scope_kw["session"] = session
+        if display_id != 0:
+            snap_scope_kw["display_id"] = display_id
         try:
             snap = capture_snapshot(
                 serial=serial,
@@ -658,6 +1019,7 @@ def observe_screen(
                 quality=quality,
                 som=False,
                 include_occluded=include_occluded,
+                **snap_scope_kw,
             )
         except Exception:
             if d is None:
@@ -670,6 +1032,7 @@ def observe_screen(
                 quality=quality,
                 som=False,
                 include_occluded=include_occluded,
+                **snap_scope_kw,
             )
         degraded_warnings: list[dict[str, str]] = [_hierarchy_timeout_warning(exc.timeout)]
         seen_codes = {w["code"] for w in degraded_warnings}
@@ -711,6 +1074,8 @@ def observe_screen(
             timeout_scale=timeout_scale,
             include_occluded=include_occluded,
             dump_timeout=dump_timeout,
+            session=session,
+            display_id=display_id,
         )
     except HierarchyTimeoutError as exc:
         return _degraded_timeout_response(exc, rechecked_flag=False)
@@ -739,6 +1104,8 @@ def observe_screen(
                 timeout_scale=timeout_scale,
                 include_occluded=include_occluded,
                 dump_timeout=dump_timeout,
+                session=session,
+                display_id=display_id,
             )
         except HierarchyTimeoutError as exc:
             return _degraded_timeout_response(exc, rechecked_flag=True)
@@ -751,6 +1118,11 @@ def observe_screen(
 
     snapshot_info: Optional[dict[str, Any]] = None
     if needs_visual:
+        snap_scope_kw = {}
+        if session is not None:
+            snap_scope_kw["session"] = session
+        if display_id != 0:
+            snap_scope_kw["display_id"] = display_id
         snap = capture_snapshot(
             serial,
             d,
@@ -762,6 +1134,7 @@ def observe_screen(
             precomputed_elements=elements,
             precomputed_warnings=[],
             dump_timeout=dump_timeout,
+            **snap_scope_kw,
         )
         for w in snap.get("warnings", []):
             if w.get("code") not in warning_codes:
@@ -774,7 +1147,7 @@ def observe_screen(
         if snap.get("frame_id"):
             snapshot_info["frame_id"] = snap["frame_id"]
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "serial": serial,
         "mode": "tree+snap" if needs_visual else "tree",
@@ -788,3 +1161,6 @@ def observe_screen(
         "snapshot": snapshot_info,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
+    if tree_res.get("state_id"):
+        result["state_id"] = tree_res["state_id"]
+    return result

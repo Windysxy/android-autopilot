@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
 import time
@@ -25,17 +26,28 @@ from .diagnostics import (
     detect_opaque_surface,
     detect_partial_opaque_ui,
 )
-from .inspect import get_top_activity
+from .inspect import (
+    capture_process_checkpoint,
+    collect_crash_evidence,
+    get_top_activity,
+    load_verify_checkpoint,
+    save_verify_checkpoint,
+)
+from .policy import get_active_policy
 from .ui_tree import (
     DEFAULT_DUMP_TIMEOUT,
     HierarchyTimeoutError,
+    StateSnapshot,
     UiElement,
     compute_tree_quality,
     dump_hierarchy_bounded,
     extract_visible_node_signatures,
     find_cached_element,
     find_clickable_ancestor_bounds,
+    generate_state_id,
     get_default_dump_timeout,
+    get_latest_state_snapshot,
+    get_state_snapshot,
     parse_hierarchy_with_meta,
     save_tree_cache,
 )
@@ -46,6 +58,117 @@ _SYSTEM_BAR_PACKAGES = frozenset({"com.android.systemui"})
 
 def _clamp_scale(timeout_scale: float) -> float:
     return max(0.5, float(timeout_scale))
+
+
+def _get_window_size_compat(
+    serial: Optional[str],
+    d: Any = None,
+    display_id: int = 0,
+) -> Optional[tuple[int, int]]:
+    if not serial:
+        return None
+    eff = int(display_id or 0)
+    try:
+        return get_cached_window_size(serial, d, display_id=eff)
+    except TypeError:
+        return get_cached_window_size(serial, d)
+
+
+def _get_top_activity_compat(serial: str, display_id: int = 0) -> dict[str, str]:
+    eff = int(display_id or 0)
+    try:
+        return get_top_activity(serial, display_id=eff)
+    except TypeError:
+        return get_top_activity(serial)
+
+
+def _get_latest_stream_frame(serial: Optional[str], *, require_alive: bool = False) -> Optional[Any]:
+    if not serial:
+        return None
+    try:
+        from .stream import get_stream_manager
+
+        slot = get_stream_manager().get_slot(serial)
+        if slot is None:
+            return None
+        if require_alive and not slot.stream_alive:
+            return None
+        return slot.get_latest(allow_stale_if_alive=True)
+    except Exception:
+        return None
+
+
+def _normalize_blocked_payload(blk: dict[str, Any], t0: float) -> dict[str, Any]:
+    out = dict(blk)
+    out["ok"] = False
+    out["blocked"] = True
+    msg = out.get("message") or out.get("error") or f"Action blocked ({out.get('error_code', 'blocked')})."
+    out.setdefault("message", msg)
+    out.setdefault("error", msg)
+    out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return out
+
+
+def _emit_blocked_telemetry(
+    serial: Optional[str],
+    cmd: str,
+    blk: dict[str, Any],
+    *,
+    xy: Optional[tuple[int, int] | list[int]] = None,
+    bounds: Optional[list[int]] = None,
+    index: Optional[int] = None,
+    label: str = "",
+    guard_roi: Optional[list[int]] = None,
+) -> None:
+    err_code = str(blk.get("error_code") or "blocked")
+    ev: dict[str, Any] = {
+        "cmd": cmd,
+        "status": err_code,
+        "error_code": err_code,
+        "blocked": True,
+        "index": index,
+        "label": label,
+    }
+    if xy is not None:
+        ev["xy"] = [int(xy[0]), int(xy[1])]
+        ev["point"] = [int(xy[0]), int(xy[1])]
+    if bounds is not None:
+        ev["bounds"] = list(bounds)
+    if guard_roi is not None:
+        ev["guard_roi"] = list(guard_roi)
+    _emit_action_telemetry(serial, ev)
+
+
+def _save_on_change_snapshot(
+    serial: str,
+    d: Optional["u2.Device"],
+    on_change_out: Optional[str],
+    *,
+    actual_pkg: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    if not on_change_out:
+        return None, None, None
+    try:
+        from .vision import capture_fresh_frame, save_pil_image
+
+        fresh_img, guard_source, fresh_screen, fresh_frame_id, fresh_fg, _ = capture_fresh_frame(serial, d)
+        saved_path, _ = save_pil_image(
+            fresh_img,
+            on_change_out,
+            max_width=540,
+            quality=60,
+            screen_size=fresh_screen or fresh_img.size,
+            fg_app=actual_pkg or fresh_fg,
+            frame_id=fresh_frame_id,
+            serial=serial,
+            session=session,
+            display_id=display_id,
+        )
+        return saved_path, guard_source, fresh_frame_id
+    except Exception:
+        return None, None, None
 
 
 def dump_ui_tree_detailed(
@@ -60,9 +183,13 @@ def dump_ui_tree_detailed(
     include_occluded: bool = False,
     settle_ms: int = 0,
     dump_timeout: Optional[float] = None,
+    *,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     scale = _clamp_scale(timeout_scale)
-    screen_size = get_cached_window_size(serial, d)
+    eff_display = int(display_id or 0)
+    screen_size = _get_window_size_compat(serial, d, display_id=eff_display)
     if settle_ms > 0:
         try:
             _wait_hierarchy_settled(d, settle_ms=settle_ms, timeout_scale=scale, dump_timeout=dump_timeout)
@@ -110,6 +237,7 @@ def dump_ui_tree_detailed(
             screen_size=screen_size,
             include_offscreen=include_offscreen,
             include_occluded=include_occluded,
+            display_id=eff_display,
         )
 
         # If page is mid-slide-in (many offscreen nodes & few/no non-SystemUI visible nodes),
@@ -132,8 +260,23 @@ def dump_ui_tree_detailed(
     meta["slide_retries"] = slide_attempts
     meta["transition_in_progress"] = mid_transition
 
-    save_tree_cache(serial, elements)
-    quality = compute_tree_quality(xml_content, elements, screen_size=screen_size)
+    gen_state_id = generate_state_id(xml_text=xml_content, elements=elements)
+    pinned_frame = _get_latest_stream_frame(serial, require_alive=False)
+    try:
+        save_tree_cache(
+            serial,
+            elements,
+            session=session,
+            display_id=eff_display,
+            xml_text=xml_content,
+            screen_size=screen_size,
+            pinned_frame=pinned_frame,
+            state_id=gen_state_id,
+        )
+    except TypeError:
+        save_tree_cache(serial, elements)
+
+    quality = compute_tree_quality(xml_content, elements, screen_size=screen_size, display_id=eff_display)
     warnings: list[dict[str, str]] = []
     if mid_transition:
         warnings.append(
@@ -155,6 +298,7 @@ def dump_ui_tree_detailed(
             warnings.append(partial)
 
     return {
+        "state_id": gen_state_id,
         "elements": elements,
         "warnings": warnings,
         "meta": meta,
@@ -174,6 +318,9 @@ def dump_ui_tree(
     include_offscreen: bool = False,
     include_occluded: bool = False,
     dump_timeout: Optional[float] = None,
+    *,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> tuple[list[UiElement], list[dict[str, str]]]:
     res = dump_ui_tree_detailed(
         serial,
@@ -186,6 +333,8 @@ def dump_ui_tree(
         include_offscreen=include_offscreen,
         include_occluded=include_occluded,
         dump_timeout=dump_timeout,
+        session=session,
+        display_id=display_id,
     )
     return res["elements"], res["warnings"]
 
@@ -807,6 +956,315 @@ def _evaluate_click_guard(
     return True, passed_info
 
 
+def _evaluate_state_occ(
+    serial: str,
+    d: Optional["u2.Device"],
+    state_snap: StateSnapshot,
+    cx: int,
+    cy: int,
+    *,
+    elem: Optional[UiElement] = None,
+    roi_radius: float = 0.08,
+    guard_threshold: float = 8.0,
+    on_change_out: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+    t_action_start: float,
+) -> tuple[bool, int, int, Optional[UiElement], dict[str, Any]]:
+    """Dual-tier `--state` OCC pre-check: Tier-A (`d=None`, <=20ms) -> Tier-B lazy `u2`."""
+    latest_frame = _get_latest_stream_frame(serial, require_alive=True)
+    if state_snap.pinned_frame is not None and latest_frame is not None:
+        from .vision import evaluate_state_frame_stability
+
+        eff_scr = (
+            state_snap.screen_size
+            or _get_window_size_compat(serial, d, display_id=display_id)
+            or getattr(latest_frame, "screen_size", None)
+            or (latest_frame.width, latest_frame.height)
+        )
+        stab = evaluate_state_frame_stability(
+            state_snap.pinned_frame,
+            latest_frame,
+            cx,
+            cy,
+            eff_scr,
+            roi_radius=roi_radius,
+            roi_mad_threshold=guard_threshold,
+        )
+        if stab.get("rotated"):
+            saved_path, _, _ = _save_on_change_snapshot(
+                serial, d, on_change_out, session=session, display_id=display_id
+            )
+            return (
+                False,
+                cx,
+                cy,
+                elem,
+                _normalize_blocked_payload(
+                    {
+                        "error_code": "stale_state_ref",
+                        "message": "Screen orientation changed since observed state.",
+                        "state_id": state_snap.state_id,
+                        "state_check": stab,
+                        "target": [cx, cy],
+                        "on_change_path": saved_path,
+                    },
+                    t_action_start,
+                ),
+            )
+        if stab.get("stable"):
+            return (
+                True,
+                cx,
+                cy,
+                elem,
+                {
+                    "tier": stab["tier"],
+                    "mad": stab.get("mad"),
+                    "state_id": state_snap.state_id,
+                },
+            )
+
+    # Tier-B: lazy u2 structural verification
+    top = _get_top_activity_compat(serial, display_id=display_id)
+    cur_pkg = (top.get("package") or "").strip()
+    if state_snap.fg_pkg and cur_pkg and cur_pkg != state_snap.fg_pkg:
+        saved_path, guard_source, fresh_frame_id = _save_on_change_snapshot(
+            serial, d, on_change_out, actual_pkg=cur_pkg, session=session, display_id=display_id
+        )
+        return (
+            False,
+            cx,
+            cy,
+            elem,
+            _normalize_blocked_payload(
+                {
+                    "error_code": "guard_fg_app_changed",
+                    "message": f"Foreground app changed from {state_snap.fg_pkg!r} to {cur_pkg!r}; click aborted.",
+                    "expected_app": state_snap.fg_pkg,
+                    "current_app": cur_pkg,
+                    "expected_pkg": state_snap.fg_pkg,
+                    "actual_pkg": cur_pkg,
+                    "state_id": state_snap.state_id,
+                    "guard_source": guard_source,
+                    "on_change_path": saved_path,
+                    "frame_id": fresh_frame_id,
+                },
+                t_action_start,
+            ),
+        )
+
+    dev = d
+    if dev is None:
+        from .device import connect_u2
+
+        _, dev = connect_u2(serial)
+
+    fresh_xml = dump_hierarchy_bounded(
+        dev,
+        compressed=False,
+        timeout=min(get_default_dump_timeout(), 4.0),
+    )
+    fresh_scr = state_snap.screen_size or _get_window_size_compat(serial, dev, display_id=display_id)
+    fresh_elements, _ = parse_hierarchy_with_meta(
+        fresh_xml,
+        interactive_only=False,
+        include_text=True,
+        max_elements=250,
+        screen_size=fresh_scr,
+        include_offscreen=False,
+        include_occluded=False,
+        display_id=display_id,
+    )
+
+    # Check new-window occlusion at (cx, cy)
+    expected_pkg = (elem.package if (elem is not None and elem.package) else state_snap.fg_pkg) or ""
+    if expected_pkg:
+        covering = [
+            e
+            for e in fresh_elements
+            if e.bounds[0] <= cx <= e.bounds[2]
+            and e.bounds[1] <= cy <= e.bounds[3]
+            and (e.package or "").strip()
+        ]
+        if covering:
+            covering.sort(key=lambda e: max(0, e.bounds[2] - e.bounds[0]) * max(0, e.bounds[3] - e.bounds[1]))
+            top_cover = covering[0]
+            if top_cover.package != expected_pkg:
+                saved_path, _, _ = _save_on_change_snapshot(
+                    serial, dev, on_change_out, actual_pkg=top_cover.package, session=session, display_id=display_id
+                )
+                return (
+                    False,
+                    cx,
+                    cy,
+                    elem,
+                    _normalize_blocked_payload(
+                        {
+                            "error_code": "blocked_by_new_window",
+                            "message": (
+                                f"Target at ({cx},{cy}) is occluded by a new window from "
+                                f"'{top_cover.package}' (expected '{expected_pkg}')."
+                            ),
+                            "state_id": state_snap.state_id,
+                            "occluding_package": top_cover.package,
+                            "expected_package": expected_pkg,
+                            "target": [cx, cy],
+                            "on_change_path": saved_path,
+                        },
+                        t_action_start,
+                    ),
+                )
+
+    if elem is not None:
+        old_cx, old_cy = elem.center
+        candidates = [
+            e
+            for e in fresh_elements
+            if e.resource_id == elem.resource_id
+            and e.class_name == elem.class_name
+            and e.label == elem.label
+        ]
+        eff_sw, eff_sh = fresh_scr if (fresh_scr and fresh_scr[0] > 0 and fresh_scr[1] > 0) else (1080, 2400)
+        tol_px = max(16, round(0.015 * min(eff_sw, eff_sh)))
+        if not candidates:
+            saved_path, _, _ = _save_on_change_snapshot(
+                serial, dev, on_change_out, actual_pkg=cur_pkg or None, session=session, display_id=display_id
+            )
+            return (
+                False,
+                cx,
+                cy,
+                elem,
+                _normalize_blocked_payload(
+                    {
+                        "error_code": "stale_state_ref",
+                        "message": f"Element [{elem.index}] no longer present since state '{state_snap.state_id}'.",
+                        "state_id": state_snap.state_id,
+                        "delta_px": None,
+                        "tol_px": tol_px,
+                        "target": [old_cx, old_cy],
+                        "on_change_path": saved_path,
+                    },
+                    t_action_start,
+                ),
+            )
+        best = min(candidates, key=lambda e: math.hypot(e.center[0] - old_cx, e.center[1] - old_cy))
+        delta = math.hypot(best.center[0] - old_cx, best.center[1] - old_cy)
+        if delta > tol_px:
+            saved_path, _, _ = _save_on_change_snapshot(
+                serial, dev, on_change_out, actual_pkg=cur_pkg or None, session=session, display_id=display_id
+            )
+            return (
+                False,
+                cx,
+                cy,
+                elem,
+                _normalize_blocked_payload(
+                    {
+                        "error_code": "stale_state_ref",
+                        "message": (
+                            f"Element [{elem.index}] drifted by {delta:.1f}px "
+                            f"(tolerance {tol_px}px) since state '{state_snap.state_id}'."
+                        ),
+                        "state_id": state_snap.state_id,
+                        "delta_px": round(delta, 1),
+                        "tol_px": tol_px,
+                        "target": [old_cx, old_cy],
+                        "on_change_path": saved_path,
+                    },
+                    t_action_start,
+                ),
+            )
+        return (
+            True,
+            best.center[0],
+            best.center[1],
+            best,
+            {
+                "tier": "tier_b_follow",
+                "state_id": state_snap.state_id,
+                "delta_px": round(delta, 1),
+                "tol_px": tol_px,
+            },
+        )
+
+    return (
+        True,
+        cx,
+        cy,
+        elem,
+        {
+            "tier": "tier_b_structural",
+            "state_id": state_snap.state_id,
+        },
+    )
+
+
+def _check_xy_label_policy(
+    serial: str,
+    d: Optional["u2.Device"],
+    policy: Any,
+    x: int,
+    y: int,
+    *,
+    state_snap: Optional[StateSnapshot] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> Optional[dict[str, Any]]:
+    if not policy.block_labels:
+        return None
+    snap = state_snap or get_latest_state_snapshot(serial, session=session, display_id=display_id)
+    xy_elements: Optional[list[UiElement]] = None
+    if snap is not None and snap.elements:
+        age_s = max(0.0, time.time() - float(snap.timestamp))
+        if age_s <= 1.5:
+            xy_elements = snap.elements
+        elif age_s <= 15.0 and snap.pinned_frame is not None:
+            live_frm = _get_latest_stream_frame(serial, require_alive=True)
+            if live_frm is not None:
+                from .vision import evaluate_state_frame_stability
+
+                eff_s = (
+                    snap.screen_size
+                    or getattr(live_frm, "screen_size", None)
+                    or (live_frm.width, live_frm.height)
+                )
+                stab = evaluate_state_frame_stability(
+                    snap.pinned_frame,
+                    live_frm,
+                    x,
+                    y,
+                    eff_s,
+                    full_mad_threshold=1.0,
+                )
+                if stab.get("stable") and stab.get("tier") in ("frame_id", "full_mad"):
+                    xy_elements = snap.elements
+    if xy_elements is None:
+        dev = d
+        if dev is None:
+            from .device import connect_u2
+
+            _, dev = connect_u2(serial)
+        fresh_xml = dump_hierarchy_bounded(
+            dev,
+            compressed=False,
+            timeout=min(get_default_dump_timeout(), 4.0),
+        )
+        scr_sz = _get_window_size_compat(serial, dev, display_id=display_id)
+        xy_elements, _ = parse_hierarchy_with_meta(
+            fresh_xml,
+            interactive_only=False,
+            include_text=True,
+            max_elements=250,
+            screen_size=scr_sz,
+            include_offscreen=False,
+            include_occluded=False,
+            display_id=display_id,
+        )
+    return policy.check_xy_elements_blocked(x, y, xy_elements)
+
+
 def perform_click(
     serial: str,
     d: Optional["u2.Device"],
@@ -834,17 +1292,71 @@ def perform_click(
     mad_threshold: float = 1.5,
     out_path: Optional[str] = None,
     lock_timeout: Optional[float] = None,
+    space: str = "screen",
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     scale = _clamp_scale(timeout_scale)
+    eff_display = int(display_id or 0)
     effective_wait = wait_timeout * scale
     guard_enabled = bool(guard_ref or guard_pkg)
+    policy = get_active_policy()
 
     with device_write_lock(serial, timeout=lock_timeout):
         t_guard = time.perf_counter()
         ref_info: Optional[dict[str, Any]] = None
         expected_pkg: Optional[str] = guard_pkg
         actual_pkg: Optional[str] = None
+        coord_space_warning: Optional[str] = None
+
+        # Single-entry coordinate conversion (--space screen|capture) BEFORE guard/OCC/policy/telemetry
+        if xy is not None:
+            from .vision import resolve_input_coords
+
+            scr_size = _get_window_size_compat(serial, d, display_id=eff_display)
+            coord_res = resolve_input_coords(
+                xy[0],
+                xy[1],
+                space=space,
+                guard_ref=guard_ref,
+                state_id=state_id,
+                serial=serial,
+                session=session,
+                display_id=eff_display,
+                screen_size=scr_size,
+            )
+            if not coord_res.get("ok"):
+                blk = _normalize_blocked_payload(coord_res, t0)
+                _emit_blocked_telemetry(serial, "click", blk, xy=xy)
+                return blk
+            xy = (int(coord_res["x"]), int(coord_res["y"]))
+            if coord_res.get("warning"):
+                coord_space_warning = str(coord_res["warning"])
+
+        # Step 0: --state <state_id> lookup (0.1ms, d=None)
+        state_snap: Optional[StateSnapshot] = None
+        if state_id:
+            state_snap = get_state_snapshot(serial, state_id, session=session, display_id=eff_display)
+            if state_snap is None:
+                blk = _normalize_blocked_payload(
+                    {
+                        "error_code": "stale_state_ref",
+                        "message": f"State '{state_id}' expired or superseded.",
+                        "state_id": state_id,
+                    },
+                    t0,
+                )
+                _emit_blocked_telemetry(
+                    serial,
+                    "click",
+                    blk,
+                    xy=xy,
+                    index=index,
+                    label=label or text or desc or resource_id or "",
+                )
+                return blk
 
         if guard_ref:
             from .vision import load_guard_reference
@@ -855,7 +1367,7 @@ def perform_click(
 
         # Guard Step 1: check foreground package before tapping
         if expected_pkg:
-            top = get_top_activity(serial)
+            top = _get_top_activity_compat(serial, display_id=eff_display)
             actual_pkg = (top.get("package") or "").strip()
             if actual_pkg and actual_pkg != expected_pkg:
                 saved_on_change: Optional[str] = None
@@ -875,6 +1387,8 @@ def perform_click(
                             fg_app=actual_pkg,
                             frame_id=fresh_frame_id,
                             serial=serial,
+                            session=session,
+                            display_id=eff_display,
                         )
                 except Exception:
                     pass
@@ -910,10 +1424,34 @@ def perform_click(
                 )
                 return fg_blocked
 
-        def _finalize_result(res: dict[str, Any], guard_info: Optional[dict[str, Any]]) -> dict[str, Any]:
+        def _resolve_fg_for_policy(state_check_info: Optional[dict[str, Any]] = None) -> str:
+            nonlocal actual_pkg
+            if actual_pkg:
+                return actual_pkg
+            if (
+                state_check_info is not None
+                and state_check_info.get("tier") in ("frame_id", "full_mad")
+                and state_snap is not None
+                and state_snap.fg_pkg
+            ):
+                actual_pkg = state_snap.fg_pkg
+                return actual_pkg
+            top_now = _get_top_activity_compat(serial, display_id=eff_display)
+            actual_pkg = (top_now.get("package") or "").strip()
+            return actual_pkg
+
+        def _finalize_result(
+            res: dict[str, Any],
+            guard_info: Optional[dict[str, Any]],
+            state_check_info: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
             invalidate_fg_app(serial)
             if guard_info is not None:
                 res["guard"] = guard_info
+            if state_check_info is not None:
+                res["state_check"] = state_check_info
+            if coord_space_warning:
+                res["coord_space_warning"] = coord_space_warning
             if wait_stable:
                 from .vision import wait_until_stable
 
@@ -933,6 +1471,51 @@ def perform_click(
 
         if xy is not None:
             x, y = xy
+            state_check_info: Optional[dict[str, Any]] = None
+            if state_snap is not None:
+                ok_occ, x, y, _, occ_payload = _evaluate_state_occ(
+                    serial,
+                    d,
+                    state_snap,
+                    x,
+                    y,
+                    elem=None,
+                    roi_radius=roi_radius,
+                    guard_threshold=guard_threshold,
+                    on_change_out=on_change_out,
+                    session=session,
+                    display_id=eff_display,
+                    t_action_start=t0,
+                )
+                if not ok_occ:
+                    _emit_blocked_telemetry(serial, "click", occ_payload, xy=(x, y))
+                    return occ_payload
+                state_check_info = occ_payload
+
+            if policy.is_active():
+                if policy.allow_pkgs or policy.readonly_pkgs:
+                    cur_pkg = _resolve_fg_for_policy(state_check_info)
+                    blk = policy.check_pkg_allowed(cur_pkg, action="click")
+                    if blk is not None:
+                        blk_out = _normalize_blocked_payload(blk, t0)
+                        _emit_blocked_telemetry(serial, "click", blk_out, xy=(x, y))
+                        return blk_out
+                if policy.block_labels:
+                    blk = _check_xy_label_policy(
+                        serial,
+                        d,
+                        policy,
+                        x,
+                        y,
+                        state_snap=state_snap,
+                        session=session,
+                        display_id=eff_display,
+                    )
+                    if blk is not None:
+                        blk_out = _normalize_blocked_payload(blk, t0)
+                        _emit_blocked_telemetry(serial, "click", blk_out, xy=(x, y))
+                        return blk_out
+
             guard_info: Optional[dict[str, Any]] = None
             if guard_enabled:
                 passed, g_payload = _evaluate_click_guard(
@@ -989,15 +1572,89 @@ def perform_click(
                     "long_press": long_press,
                 },
                 guard_info,
+                state_check_info,
             )
 
         if index is not None:
-            elem = find_cached_element(serial, index)
-            if elem is None:
-                raise RuntimeError(
-                    f"Element index [{index}] not found in cached tree. Run `aap tree` or `aap snap --som` first."
-                )
+            if state_snap is not None:
+                elem = next((e for e in state_snap.elements if e.index == index), None)
+                if elem is None:
+                    raise RuntimeError(
+                        f"Element index [{index}] not found in state '{state_id}'."
+                    )
+            else:
+                elem = find_cached_element(serial, index, session=session, display_id=eff_display)
+                if elem is None:
+                    raise RuntimeError(
+                        f"Element index [{index}] not found in cached tree. Run `aap tree` or `aap snap --som` first."
+                    )
             cx, cy = elem.center
+            state_check_info = None
+            if state_snap is not None:
+                ok_occ, cx, cy, new_elem, occ_payload = _evaluate_state_occ(
+                    serial,
+                    d,
+                    state_snap,
+                    cx,
+                    cy,
+                    elem=elem,
+                    roi_radius=roi_radius,
+                    guard_threshold=guard_threshold,
+                    on_change_out=on_change_out,
+                    session=session,
+                    display_id=eff_display,
+                    t_action_start=t0,
+                )
+                if not ok_occ:
+                    _emit_blocked_telemetry(
+                        serial,
+                        "click",
+                        occ_payload,
+                        xy=(cx, cy),
+                        bounds=list(elem.bounds),
+                        index=index,
+                        label=elem.display_label(),
+                    )
+                    return occ_payload
+                if new_elem is not None:
+                    elem = new_elem
+                state_check_info = occ_payload
+
+            if policy.is_active():
+                elem_texts = [elem.text, elem.content_desc, elem.label, elem.resource_id]
+                if policy.allow_pkgs or policy.readonly_pkgs:
+                    cur_pkg = _resolve_fg_for_policy(state_check_info)
+                    blk = policy.check_pkg_allowed(cur_pkg, action="click")
+                    if blk is not None:
+                        blk_out = _normalize_blocked_payload(blk, t0)
+                        _emit_blocked_telemetry(
+                            serial, "click", blk_out, xy=(cx, cy), bounds=list(elem.bounds), index=index, label=elem.display_label()
+                        )
+                        return blk_out
+                    blk = policy.check_readonly_action(
+                        cur_pkg, action="click", resource_id=elem.resource_id, texts=elem_texts
+                    )
+                    if blk is not None:
+                        blk_out = _normalize_blocked_payload(blk, t0)
+                        _emit_blocked_telemetry(
+                            serial, "click", blk_out, xy=(cx, cy), bounds=list(elem.bounds), index=index, label=elem.display_label()
+                        )
+                        return blk_out
+                if policy.block_labels:
+                    blk = policy.check_label_blocked(elem_texts, target_desc=f"index={index}")
+                    if blk is None:
+                        snap_for_parent = state_snap or get_latest_state_snapshot(
+                            serial, session=session, display_id=eff_display
+                        )
+                        if snap_for_parent is not None and snap_for_parent.elements:
+                            blk = policy.check_xy_elements_blocked(cx, cy, snap_for_parent.elements)
+                    if blk is not None:
+                        blk_out = _normalize_blocked_payload(blk, t0)
+                        _emit_blocked_telemetry(
+                            serial, "click", blk_out, xy=(cx, cy), bounds=list(elem.bounds), index=index, label=elem.display_label()
+                        )
+                        return blk_out
+
             guard_info = None
             if guard_enabled:
                 passed, g_payload = _evaluate_click_guard(
@@ -1058,12 +1715,21 @@ def perform_click(
                     "long_press": long_press,
                 },
                 guard_info,
+                state_check_info,
             )
 
         if d is None:
             raise RuntimeError("uiautomator2 connection required for semantic selectors")
 
-        win_size = get_cached_window_size(serial, d)
+        if policy.is_active() and policy.allow_pkgs:
+            cur_pkg = _resolve_fg_for_policy()
+            blk = policy.check_pkg_allowed(cur_pkg, action="click")
+            if blk is not None:
+                blk_out = _normalize_blocked_payload(blk, t0)
+                _emit_blocked_telemetry(serial, "click", blk_out, label=label or text or desc or resource_id or "")
+                return blk_out
+
+        win_size = _get_window_size_compat(serial, d, display_id=eff_display)
         sel, initial_rect = _resolve_semantic_target(
             d,
             text=text,
@@ -1108,6 +1774,63 @@ def perform_click(
 
         target_bounds = list(initial_rect) if initial_rect is not None else None
         target_label = label or text or desc or resource_id or ""
+
+        state_check_info = None
+        if state_snap is not None:
+            ok_occ, cx, cy, _, occ_payload = _evaluate_state_occ(
+                serial,
+                d,
+                state_snap,
+                cx,
+                cy,
+                elem=None,
+                roi_radius=roi_radius,
+                guard_threshold=guard_threshold,
+                on_change_out=on_change_out,
+                session=session,
+                display_id=eff_display,
+                t_action_start=t0,
+            )
+            if not ok_occ:
+                _emit_blocked_telemetry(
+                    serial, "click", occ_payload, xy=(cx, cy), bounds=target_bounds, label=target_label
+                )
+                return occ_payload
+            state_check_info = occ_payload
+
+        if policy.is_active():
+            sel_info = _read_selector_info(sel) if sel is not None else None
+            sem_texts: list[str | None] = [text, desc, label, resource_id]
+            sem_res_id = resource_id
+            if isinstance(sel_info, dict):
+                sem_texts.extend(
+                    [
+                        sel_info.get("text"),
+                        sel_info.get("contentDescription"),
+                        sel_info.get("resourceName"),
+                    ]
+                )
+                if not sem_res_id and sel_info.get("resourceName"):
+                    sem_res_id = str(sel_info.get("resourceName"))
+            if policy.block_labels:
+                blk = policy.check_label_blocked(sem_texts, target_desc=target_label)
+                if blk is not None:
+                    blk_out = _normalize_blocked_payload(blk, t0)
+                    _emit_blocked_telemetry(
+                        serial, "click", blk_out, xy=(cx, cy), bounds=target_bounds, label=target_label
+                    )
+                    return blk_out
+            if policy.readonly_pkgs:
+                cur_pkg = _resolve_fg_for_policy(state_check_info)
+                blk = policy.check_readonly_action(
+                    cur_pkg, action="click", resource_id=sem_res_id, texts=sem_texts
+                )
+                if blk is not None:
+                    blk_out = _normalize_blocked_payload(blk, t0)
+                    _emit_blocked_telemetry(
+                        serial, "click", blk_out, xy=(cx, cy), bounds=target_bounds, label=target_label
+                    )
+                    return blk_out
 
         guard_info = None
         if guard_enabled:
@@ -1185,6 +1908,7 @@ def perform_click(
                 "long_press": long_press,
             },
             guard_info,
+            state_check_info,
         )
 
 
@@ -1205,6 +1929,10 @@ def perform_type(
     timeout_scale: float = 1.0,
     *,
     lock_timeout: Optional[float] = None,
+    space: str = "screen",
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     with device_write_lock(serial, timeout=lock_timeout):
         return _perform_type_locked(
@@ -1222,6 +1950,10 @@ def perform_type(
             use_ime=use_ime,
             wait_timeout=wait_timeout,
             timeout_scale=timeout_scale,
+            space=space,
+            state_id=state_id,
+            session=session,
+            display_id=display_id,
         )
 
 
@@ -1240,26 +1972,110 @@ def _perform_type_locked(
     use_ime: bool = False,
     wait_timeout: float = 3.0,
     timeout_scale: float = 1.0,
+    *,
+    space: str = "screen",
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     scale = _clamp_scale(timeout_scale)
+    eff_display = int(display_id or 0)
     focus_confirmed: Optional[bool] = None
+    coord_space_warning: Optional[str] = None
+    policy = get_active_policy()
+
+    # Single-entry coordinate conversion BEFORE focusing/policy/telemetry (NEVER double-scale!)
+    if xy is not None:
+        from .vision import resolve_input_coords
+
+        scr_size = _get_window_size_compat(serial, d, display_id=eff_display)
+        coord_res = resolve_input_coords(
+            xy[0],
+            xy[1],
+            space=space,
+            state_id=state_id,
+            serial=serial,
+            session=session,
+            display_id=eff_display,
+            screen_size=scr_size,
+        )
+        if not coord_res.get("ok"):
+            blk = _normalize_blocked_payload(coord_res, t0)
+            _emit_blocked_telemetry(serial, "type", blk, xy=xy)
+            return blk
+        xy = (int(coord_res["x"]), int(coord_res["y"]))
+        if coord_res.get("warning"):
+            coord_space_warning = str(coord_res["warning"])
+
+    if policy.is_active():
+        cur_pkg = (_get_top_activity_compat(serial, display_id=eff_display).get("package") or "").strip()
+        blk = policy.check_pkg_allowed(cur_pkg, action="type")
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "type", blk_out, xy=xy, index=index, label=label or text or resource_id or "")
+            return blk_out
+
+        target_res_id = resource_id
+        if not target_res_id and index is not None:
+            cached_el = find_cached_element(serial, index, session=session, display_id=eff_display)
+            if cached_el is not None:
+                target_res_id = cached_el.resource_id
+        elif not target_res_id and xy is not None:
+            snap_latest = (
+                get_state_snapshot(serial, state_id, session=session, display_id=eff_display)
+                if state_id
+                else get_latest_state_snapshot(serial, session=session, display_id=eff_display)
+            )
+            if snap_latest is not None and snap_latest.elements:
+                hits = [
+                    e
+                    for e in snap_latest.elements
+                    if e.bounds[0] <= xy[0] <= e.bounds[2] and e.bounds[1] <= xy[1] <= e.bounds[3]
+                ]
+                if hits:
+                    hits.sort(key=lambda e: max(0, e.bounds[2] - e.bounds[0]) * max(0, e.bounds[3] - e.bounds[1]))
+                    target_res_id = hits[0].resource_id
+
+        blk = policy.check_readonly_action(
+            cur_pkg,
+            action="type",
+            enter=enter,
+            resource_id=target_res_id,
+            texts=[label, text, resource_id],
+        )
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "type", blk_out, xy=xy, index=index, label=label or text or resource_id or "")
+            return blk_out
+
+    click_scope_kw: dict[str, Any] = {}
+    if state_id is not None:
+        click_scope_kw["state_id"] = state_id
+    if session is not None:
+        click_scope_kw["session"] = session
+    if eff_display != 0:
+        click_scope_kw["display_id"] = eff_display
 
     if xy is not None:
-        perform_click(
+        click_res = perform_click(
             serial,
             d,
             xy=xy,
+            space="screen",
             wait_timeout=wait_timeout,
             timeout_scale=scale,
+            **click_scope_kw,
         )
+        if isinstance(click_res, dict) and (click_res.get("blocked") or not click_res.get("ok")):
+            return click_res
         if d is not None:
             focus_confirmed = _wait_input_focused(d, sel=None, timeout=1.5 * scale)
         else:
             time.sleep(0.25 * scale)
             focus_confirmed = False
     elif index is not None or resource_id is not None or text is not None or label is not None:
-        perform_click(
+        click_res = perform_click(
             serial,
             d,
             index=index,
@@ -1268,13 +2084,28 @@ def _perform_type_locked(
             label=label,
             wait_timeout=wait_timeout,
             timeout_scale=scale,
+            **click_scope_kw,
         )
+        if isinstance(click_res, dict) and (click_res.get("blocked") or not click_res.get("ok")):
+            return click_res
         focus_sel = (
             _build_selector(d, text=text or label, resource_id=resource_id)
             if (d is not None and (resource_id is not None or text is not None or label is not None))
             else None
         )
         focus_confirmed = _wait_input_focused(d, sel=focus_sel, timeout=1.5 * scale)
+    elif state_id is not None:
+        if get_state_snapshot(serial, state_id, session=session, display_id=eff_display) is None:
+            blk = _normalize_blocked_payload(
+                {
+                    "error_code": "stale_state_ref",
+                    "message": f"State '{state_id}' expired or superseded.",
+                    "state_id": state_id,
+                },
+                t0,
+            )
+            _emit_blocked_telemetry(serial, "type", blk)
+            return blk
 
     ime_restored: Optional[str] = None
     used_ascii_fast_path = False
@@ -1434,6 +2265,8 @@ def _perform_type_locked(
     }
     if clip_ack_ms is not None:
         result_payload["ack_ms"] = clip_ack_ms
+    if coord_space_warning:
+        result_payload["coord_space_warning"] = coord_space_warning
     return result_payload
 
 
@@ -1444,11 +2277,18 @@ def _resolve_container_bounds(
     resource_id: Optional[str] = None,
     desc: Optional[str] = None,
     label: Optional[str] = None,
+    *,
+    state_snap: Optional[StateSnapshot] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> Optional[tuple[int, int, int, int]]:
     if index is not None:
         if not serial:
             raise RuntimeError("Device serial required to resolve --index bounds")
-        elem = find_cached_element(serial, index)
+        if state_snap is not None:
+            elem = next((e for e in state_snap.elements if e.index == index), None)
+        else:
+            elem = find_cached_element(serial, index, session=session, display_id=display_id)
         if elem is None:
             raise RuntimeError(f"Element index [{index}] not found in cached tree. Run `aap tree` first.")
         b = elem.bounds
@@ -1491,6 +2331,10 @@ def perform_swipe(
     mad_threshold: float = 1.5,
     out_path: Optional[str] = None,
     lock_timeout: Optional[float] = None,
+    space: str = "screen",
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     with device_write_lock(serial, timeout=lock_timeout):
         return _perform_swipe_locked(
@@ -1511,6 +2355,10 @@ def perform_swipe(
             max_ms=max_ms,
             mad_threshold=mad_threshold,
             out_path=out_path,
+            space=space,
+            state_id=state_id,
+            session=session,
+            display_id=display_id,
         )
 
 
@@ -1533,21 +2381,91 @@ def _perform_swipe_locked(
     max_ms: int = 850,
     mad_threshold: float = 1.5,
     out_path: Optional[str] = None,
+    space: str = "screen",
+    state_id: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    eff_display = int(display_id or 0)
+    coord_space_warning: Optional[str] = None
+    policy = get_active_policy()
+
+    state_snap: Optional[StateSnapshot] = None
+    if state_id and serial:
+        state_snap = get_state_snapshot(serial, state_id, session=session, display_id=eff_display)
+        if state_snap is None:
+            blk = _normalize_blocked_payload(
+                {
+                    "error_code": "stale_state_ref",
+                    "message": f"State '{state_id}' expired or superseded.",
+                    "state_id": state_id,
+                },
+                t0,
+            )
+            _emit_blocked_telemetry(serial, "swipe", blk)
+            return blk
+
+    if policy.is_active() and serial and policy.allow_pkgs:
+        cur_pkg = (_get_top_activity_compat(serial, display_id=eff_display).get("package") or "").strip()
+        blk = policy.check_pkg_allowed(cur_pkg, action="swipe")
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "swipe", blk_out)
+            return blk_out
 
     container: Optional[tuple[int, int, int, int]] = None
     if from_xy is not None or to_xy is not None:
         if from_xy is None or to_xy is None:
             raise ValueError("Provide both --from x1,y1 and --to x2,y2 for custom coordinate swipe.")
-        x1, y1 = from_xy
-        x2, y2 = to_xy
+        from .vision import resolve_input_coords
+
+        scr_size = _get_window_size_compat(serial, d, display_id=eff_display) if serial else None
+        r_from = resolve_input_coords(
+            from_xy[0],
+            from_xy[1],
+            space=space,
+            state_id=state_id,
+            serial=serial,
+            session=session,
+            display_id=eff_display,
+            screen_size=scr_size,
+        )
+        if not r_from.get("ok"):
+            blk = _normalize_blocked_payload(r_from, t0)
+            _emit_blocked_telemetry(serial, "swipe", blk, xy=from_xy)
+            return blk
+        r_to = resolve_input_coords(
+            to_xy[0],
+            to_xy[1],
+            space=space,
+            state_id=state_id,
+            serial=serial,
+            session=session,
+            display_id=eff_display,
+            screen_size=scr_size,
+        )
+        if not r_to.get("ok"):
+            blk = _normalize_blocked_payload(r_to, t0)
+            _emit_blocked_telemetry(serial, "swipe", blk, xy=to_xy)
+            return blk
+        x1, y1 = int(r_from["x"]), int(r_from["y"])
+        x2, y2 = int(r_to["x"]), int(r_to["y"])
+        coord_space_warning = r_from.get("warning") or r_to.get("warning")
         dir_label = direction.lower() if direction else "custom"
     else:
         if not direction:
             raise ValueError("Provide a direction (up/down/left/right) or --from & --to coordinates.")
         container = _resolve_container_bounds(
-            serial, d, index=index, resource_id=resource_id, desc=desc, label=label
+            serial,
+            d,
+            index=index,
+            resource_id=resource_id,
+            desc=desc,
+            label=label,
+            state_snap=state_snap,
+            session=session,
+            display_id=eff_display,
         )
         if container is not None:
             bx1, by1, bx2, by2 = container
@@ -1558,7 +2476,7 @@ def _perform_swipe_locked(
             dx = max(1, int((right - left) * min(scale, 0.9) / 2))
             dy = max(1, int((bottom - top) * min(scale, 0.9) / 2))
         else:
-            size = get_cached_window_size(serial, d) if serial else None
+            size = _get_window_size_compat(serial, d, display_id=eff_display) if serial else None
             if size is None and d is not None:
                 w, h = d.window_size()
             elif size is not None:
@@ -1646,6 +2564,8 @@ def _perform_swipe_locked(
         "to": [x2, y2],
         "duration_ms": duration_ms,
     }
+    if coord_space_warning:
+        payload["coord_space_warning"] = coord_space_warning
     if wait_stable:
         from .vision import wait_until_stable
 
@@ -1685,6 +2605,8 @@ def scroll_to_element(
     sleep_fn: Callable[[float], None] = time.sleep,
     *,
     lock_timeout: Optional[float] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     with device_write_lock(serial, timeout=lock_timeout):
         return _scroll_to_element_locked(
@@ -1705,6 +2627,8 @@ def scroll_to_element(
             scale=scale,
             duration_ms=duration_ms,
             sleep_fn=sleep_fn,
+            session=session,
+            display_id=display_id,
         )
 
 
@@ -1726,15 +2650,29 @@ def _scroll_to_element_locked(
     scale: float = 0.6,
     duration_ms: Optional[int] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     t_scale = _clamp_scale(timeout_scale)
+    eff_display = int(display_id or 0)
     swipe_scale = max(0.1, min(0.95, float(scale)))
     swipe_steps = 18
+    policy = get_active_policy()
+
+    eff_serial = serial or getattr(d, "serial", None)
+    if policy.is_active() and eff_serial and policy.allow_pkgs:
+        cur_pkg = (_get_top_activity_compat(eff_serial, display_id=eff_display).get("package") or "").strip()
+        blk = policy.check_pkg_allowed(cur_pkg, action="scroll_to")
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(eff_serial, "scroll_to", blk_out, label=label or text or desc or resource_id or "")
+            return blk_out
 
     win_size: Optional[tuple[int, int]] = None
     if serial:
-        win_size = get_cached_window_size(serial, d)
+        win_size = _get_window_size_compat(serial, d, display_id=eff_display)
     elif hasattr(d, "window_size"):
         try:
             ws = d.window_size()
@@ -1803,6 +2741,51 @@ def _scroll_to_element_locked(
                         initial_rect=found_rect,
                         sleep_fn=sleep_fn,
                     )
+                if policy.is_active():
+                    sel_info = _read_selector_info(found_sel) if found_sel is not None else None
+                    scroll_texts: list[str | None] = [text, desc, label, resource_id]
+                    scroll_res_id = resource_id
+                    if isinstance(sel_info, dict):
+                        scroll_texts.extend(
+                            [
+                                sel_info.get("text"),
+                                sel_info.get("contentDescription"),
+                                sel_info.get("resourceName"),
+                            ]
+                        )
+                        if not scroll_res_id and sel_info.get("resourceName"):
+                            scroll_res_id = str(sel_info.get("resourceName"))
+                    if policy.block_labels:
+                        blk = policy.check_label_blocked(
+                            scroll_texts, target_desc=label or text or desc or resource_id or ""
+                        )
+                        if blk is not None:
+                            blk_out = _normalize_blocked_payload(blk, t0)
+                            _emit_blocked_telemetry(
+                                eff_serial,
+                                "click",
+                                blk_out,
+                                xy=(cx, cy),
+                                bounds=list(found_rect) if found_rect is not None else None,
+                                label=label or text or desc or resource_id or "",
+                            )
+                            return blk_out
+                    if policy.readonly_pkgs and eff_serial:
+                        cur_pkg = (_get_top_activity_compat(eff_serial, display_id=eff_display).get("package") or "").strip()
+                        blk = policy.check_readonly_action(
+                            cur_pkg, action="scroll_click", resource_id=scroll_res_id, texts=scroll_texts
+                        )
+                        if blk is not None:
+                            blk_out = _normalize_blocked_payload(blk, t0)
+                            _emit_blocked_telemetry(
+                                eff_serial,
+                                "click",
+                                blk_out,
+                                xy=(cx, cy),
+                                bounds=list(found_rect) if found_rect is not None else None,
+                                label=label or text or desc or resource_id or "",
+                            )
+                            return blk_out
                 if serial and (cx > 0 or cy > 0):
                     _, tap_backend = _fast_tap(serial, cx, cy, screen_size=win_size, d=d)
                     _emit_action_telemetry(
@@ -1977,9 +2960,12 @@ def open_target(
     sleep_fn: Callable[[float], None] = time.sleep,
     *,
     lock_timeout: Optional[float] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     with device_write_lock(serial, timeout=lock_timeout):
-        return _open_target_locked(serial, d, target, cold=cold, restart=restart, sleep_fn=sleep_fn)
+        return _open_target_locked(
+            serial, d, target, cold=cold, restart=restart, sleep_fn=sleep_fn, display_id=display_id
+        )
 
 
 def _open_target_locked(
@@ -1989,8 +2975,24 @@ def _open_target_locked(
     cold: bool = False,
     restart: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    policy = get_active_policy()
+    if policy.is_active() and policy.allow_pkgs:
+        if "://" in target:
+            target_pkg: Optional[str] = None
+        elif "/" in target:
+            target_pkg = target.split("/", 1)[0].strip() or None
+        else:
+            target_pkg = target.strip() or None
+        blk = policy.check_pkg_allowed(target_pkg, action="open")
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "open", blk_out, label=target)
+            return blk_out
+
     invalidate_fg_app(serial)
     should_stop = bool(cold or restart)
     wait_sec = 0.8 if restart else 0.3
@@ -2070,15 +3072,40 @@ def press_key(
     key: str,
     *,
     lock_timeout: Optional[float] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     with device_write_lock(serial, timeout=lock_timeout):
-        return _press_key_locked(serial, d, key)
+        return _press_key_locked(serial, d, key, display_id=display_id)
 
 
-def _press_key_locked(serial: str, d: Optional["u2.Device"], key: str) -> dict[str, Any]:
+perform_key = press_key
+
+
+def _press_key_locked(
+    serial: str,
+    d: Optional["u2.Device"],
+    key: str,
+    *,
+    display_id: int = 0,
+) -> dict[str, Any]:
     from .setup_device import dismiss_non_secure_keyguard
 
     t0 = time.perf_counter()
+    eff_display = int(display_id or 0)
+    policy = get_active_policy()
+    if policy.is_active() and (policy.allow_pkgs or policy.readonly_pkgs):
+        cur_pkg = (_get_top_activity_compat(serial, display_id=eff_display).get("package") or "").strip()
+        blk = policy.check_pkg_allowed(cur_pkg, action="key", key=key)
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "key", blk_out, label=key)
+            return blk_out
+        blk = policy.check_readonly_action(cur_pkg, action="key", key=key)
+        if blk is not None:
+            blk_out = _normalize_blocked_payload(blk, t0)
+            _emit_blocked_telemetry(serial, "key", blk_out, label=key)
+            return blk_out
+
     invalidate_fg_app(serial)
     normalized = key.lower()
     if normalized == "unlock":
@@ -2106,3 +3133,129 @@ def _press_key_locked(serial: str, d: Optional["u2.Device"], key: str) -> dict[s
         payload["keyguard"] = dismiss_non_secure_keyguard(serial, send_wakeup=False)
         payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return payload
+
+
+def perform_verify(
+    serial: str,
+    package: str,
+    *,
+    d: Optional["u2.Device"] = None,
+    mark: bool = False,
+    text: Optional[str] = None,
+    id_str: Optional[str] = None,
+    label: Optional[str] = None,
+    since_state: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
+) -> dict[str, Any]:
+    """Deterministic post-action verification: device-clock logcat crashes/ANRs, live UI tree & visual health."""
+    t0 = time.perf_counter()
+    eff_display = int(display_id or 0)
+
+    if mark:
+        cp = capture_process_checkpoint(serial, package)
+        save_verify_checkpoint(serial, package, cp, session=session)
+        return {
+            "ok": True,
+            "marked": True,
+            **cp,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    cur_cp = capture_process_checkpoint(serial, package)
+    saved_cp = load_verify_checkpoint(serial, package, session=session)
+    if saved_cp is not None:
+        since_device_epoch = float(
+            saved_cp.get("device_epoch", max(0.0, float(cur_cp["device_epoch"]) - 60.0))
+        )
+        init_pids = [int(p) for p in (saved_cp.get("pids") or [])]
+    elif since_state:
+        snap = get_state_snapshot(serial, since_state, session=session, display_id=eff_display)
+        if snap is not None:
+            dt = max(0.0, float(cur_cp.get("host_ts", time.time())) - float(snap.timestamp))
+            since_device_epoch = max(0.0, float(cur_cp["device_epoch"]) - dt)
+        else:
+            since_device_epoch = max(0.0, float(cur_cp["device_epoch"]) - 60.0)
+        init_pids = []
+    else:
+        since_device_epoch = max(0.0, float(cur_cp["device_epoch"]) - 60.0)
+        init_pids = []
+
+    process_health = collect_crash_evidence(
+        serial,
+        package,
+        since_device_epoch,
+        init_pids,
+        cur_cp["pids"],
+    )
+
+    top = _get_top_activity_compat(serial, display_id=eff_display)
+    top_ok = (top.get("package") or "").strip() == package
+
+    dev = d
+    if dev is None:
+        from .device import connect_u2
+
+        _, dev = connect_u2(serial)
+
+    final_state_id: Optional[str] = None
+    elements: list[UiElement] = []
+    hierarchy_timeout = False
+    try:
+        tree_res = dump_ui_tree_detailed(
+            serial,
+            dev,
+            interactive_only=False,
+            max_elements=200,
+            session=session,
+            display_id=eff_display,
+        )
+        elements = tree_res["elements"]
+        final_state_id = tree_res.get("state_id")
+    except HierarchyTimeoutError:
+        hierarchy_timeout = True
+
+    has_assertion = any(v is not None for v in (text, id_str, label))
+    assertion_matched: Optional[bool] = None
+    if has_assertion:
+        matched = False
+        for el in elements:
+            t_ok = (text is None) or (text in (el.text or ""))
+            l_ok = (label is None) or (
+                label in (el.label or "") or label in (el.text or "") or label in (el.content_desc or "")
+            )
+            if id_str is None:
+                i_ok = True
+            elif ":id/" in id_str:
+                i_ok = el.resource_id == id_str
+            else:
+                i_ok = el.short_id() == id_str or el.resource_id.endswith(f":id/{id_str}")
+            if t_ok and l_ok and i_ok:
+                matched = True
+                break
+        assertion_matched = matched
+
+    ui_verified = bool(top_ok and not hierarchy_timeout and (assertion_matched is not False))
+
+    from .stream import get_record_manager
+
+    visual_health = get_record_manager().get_visual_health(serial, session=session, display_id=eff_display)
+
+    verdict = bool(
+        ui_verified
+        and not process_health["pid_restarted"]
+        and process_health["fatal_count"] == 0
+        and process_health["anr_count"] == 0
+    )
+    return {
+        "ok": verdict,
+        "verdict": "pass" if verdict else "fail",
+        "package": package,
+        "final_state_id": final_state_id,
+        "ui_verified": ui_verified,
+        "top_activity": top,
+        "assertion_matched": assertion_matched,
+        "process_health": process_health,
+        "visual_health": visual_health,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }

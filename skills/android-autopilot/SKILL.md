@@ -15,6 +15,10 @@ Use `aap` (`android-autopilot`) for all Android device interaction and debugging
    - Use `--clickable` or `--instance N` when multiple elements share identical labels.
    - For typing into Jetpack Compose, WebView, or unlabeled inputs without a `resource-id`, use `aap type "TEXT" --xy X,Y` (symmetric with `click --xy`). Pure ASCII + `--xy` (without `--clear`/`--use-ime`) degrades cleanly to pure ADB even if `uiautomator2` is unavailable.
    - **4-tier text input & scrcpy control fast path**: When `aap daemon start --stream` is running (uses bundled `scrcpy-server-5.0.1.jar`, no separate host `scrcpy` install needed; override via `AAP_SCRCPY_SERVER_JAR`), `click`, `scroll-to --click`, and `swipe` automatically route over the persistent `scrcpy` control socket (`input_backend="scrcpy_control"`, ~1–5ms) and fall back transparently to `adb shell input` if unavailable. `aap type` follows 4 tiers: (1) safe ASCII via `scrcpy_inject_text` (or `adb input text`), (2) native Accessibility `ACTION_SET_TEXT`, (3) `scrcpy_clipboard_paste` (handles Unicode/Compose/WebView without IME switch, waits for `ACK_CLIPBOARD`, restores backup clipboard after 300ms), and (4) `AdbKeyboard` fallback (auto-restores original system IME by default via `--restore-ime`; pass `--keep-ime` only for rapid consecutive Unicode inputs).
+   - **Observation-bound `--state` OCC & `--space capture` coordinate scaling**: `aap tree` and `aap observe` print `[state=st_xxxxxxxx]` in their header line (with zero extra ADB calls) and pin the corresponding stream frame in memory (`_STATE_RING`). Pass `--state st_xxxxxxxx` to `click` / `type` / `swipe` to guard against stale UI, orientation flips (`stale_state_ref`), or popup window occlusion (`blocked_by_new_window`) in `<= 20ms` when `--stream` is active (auto-following small DPI-adaptive layout shifts via lazy `u2` fallback if the local ROI changed). Whenever passing pixel coordinates read from a downscaled screenshot (`aap snap --preset agent`), ALWAYS pass `--space capture` on `click --xy`, `type --xy`, or `swipe --from/--to` so `aap` scales them to physical screen pixels once at entry without manual math or double-scaling.
+   - **Never blindly retry `uncertain_action_outcome` (exit code 2)**: When a write command loses its daemon connection AFTER dispatch, `aap` refuses to silently replay it and exits `2` with `uncertain_action_outcome`. Always re-run `aap observe` / `aap tree` / `aap state` to reconcile what happened before deciding whether to retry.
+   - **Verify completion with `aap verify` / `batch --verify-pkg`**: Never declare a flow or test complete purely from sending the last click. Use `aap verify --pkg <pkg> --mark` before a flow and `aap verify --pkg <pkg> [--text T|--id ID|--label L]` after (or `aap batch --verify-pkg <pkg>`) to verify live UI state, zero post-checkpoint crashes/ANRs across `main,system,crash` buffers, zero crash-restarts (`pid_restarted=False`), and recording visual health (`black_frame_count`, `white_frame_count`, `flash_count`).
+   - **Host-side `DaemonPolicy` safety gate & Trust Boundary**: Start a guarded daemon with `aap daemon start --stream --policy policy.json` (`allow_pkgs`, `readonly_pkgs`, `block_labels`, `allow_search_input`, `allow_escape_keys`). Policy is frozen in the host daemon (cannot be overridden by client `AAP_*` env vars; starting with a conflicting `--policy` returns `daemon_policy_mismatch`). *Trust boundary*: `DaemonPolicy` is an in-band deterministic guardrail against UI prompt injection, accidental destructive clicks, and cross-app drift when acting through `aap`; OS-level shell sandboxing remains the host coding agent's responsibility.
 2. **Inspect structured state before guessing why something failed.**
    - Run `aap state --pkg <package>` for a compact 3-line summary (top Activity, pixel screen size/orientation, wake state, notification/error counts; pass `--log-lines N` to include error logcat lines, or `--json` for full JSON).
    - Run `aap notifs --pkg <package>` for compact one-line-per-notification output (including Android 16+ `shortCriticalText` / `PROMOTED_ONGOING`).
@@ -53,7 +57,8 @@ aap observe                          # Adaptive: delays 400ms on loading WebView
 aap observe --preset fast --dump-timeout 6
 aap tree                             # Pruned UI tree (auto-retries mid-transition; filters off-screen & occluded)
 aap tree -i --settle --dump-timeout 6
-aap click --index 3                  # Tap cached element [3] (~30-80ms)
+aap click --index 3 --state st_9c4e12ab # OCC-checked tap against observed state (<=20ms with --stream)
+aap click --xy 270,900 --space capture  # Auto-scale downscaled capture coordinates to physical pixels
 aap click --label "设置"             # Universal match (text OR content-desc, clickable-first!)
 aap click --text "设置" --clickable --instance 0
 aap click --id widget_toggle_btn
@@ -75,11 +80,13 @@ aap open "app://debug/page?tab=2"
 aap wait --activity TrafficStatsActivity --settle --timeout 5
 aap wait --text "加载中" --gone --settle-ms 300 --timeout 5
 
-# 4. Compact state & logs (add global `--json` for full JSON)
+# 4. Compact state, logs & deterministic post-action verification (add global `--json` for full JSON)
 aap state --pkg com.example.app              # 3-line summary (skips logcat by default)
 aap state --pkg com.example.app --log-lines 10
 aap notifs --pkg com.example.app
 aap logcat --pkg com.example.app -n 50 -l E
+aap verify --pkg com.example.app --mark      # Snapshot device-clock epoch + PIDs before a test flow
+aap verify --pkg com.example.app --text "设置"  # Verify live UI + 0 new crashes/ANRs + no PID restart + visual health
 
 # 5. Visual verification, TOCTOU guard, visual settling & Set-of-Mark fallback
 aap snap --preset agent -o /tmp/before.jpg        # 540px/q60; uses daemon stream FrameSlot if active, else adb screencap
@@ -91,7 +98,7 @@ aap wait --wait-stable --roi 0.0,0.1,1.0,0.8 --max-ms 850 --mad-threshold 1.5 -o
 aap install path/to/app-debug.apk --launch com.example.app
 
 # 7. Eliminate per-command latency, scrcpy control/stream FrameSlot, sessions & annotated recording
-aap daemon start --stream --stream-max-size 540 --stream-fps 15  # Bundled scrcpy-server 5.0.1 dual-socket (FrameSlot + fast control)
+aap daemon start --stream --policy ./policy.json                 # Bundled scrcpy-server 5.0.1 + frozen host safety policy
 aap -S qa1 daemon start --stream                                 # Isolated session (socket, tree cache, recording state; env AAP_SESSION)
 aap daemon stream status     # Inspect active background video streams & `control_ready` (`daemon stream start|stop|status`)
 aap daemon status            # Inspect daemon PID, uptime, cached u2 devices, active streams (`control_ready`) & recordings
@@ -101,7 +108,7 @@ aap record start -o /tmp/run.mp4 --max-size 540 --fps 20 --annotate  # Tee from 
 aap record stop              # Finalize MP4 + 48x48 temporal analysis; offline `--annotate` runs outside daemon exec_lock!
 aap record analyze /tmp/run.mp4                                  # Offline 0-token temporal anomaly scan on any MP4
 aap batch -c '[{"cmd": "click", "label": "Next", "fallbacks": [{"xy": [540, 1800]}]}]'  # Structured fallback selectors (`fallback_used`)
-aap batch -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'
+aap batch --verify-pkg com.example.app -c 'open com.example.app --cold; sleep 0.3; wait --activity MainActivity --settle; click --text "设置"; tree -i'  # Auto-checkpoint + verify receipt; hard-aborts tail on guard/policy blocks even with --continue-on-error
 aap batch --stop-on-opaque -c 'open com.game.app; observe; click --label "Play"' # Aborts on opaque_ui_surface + attaches screenshot; batch summarizes all `snapshots` & total elapsed_ms
 aap batch - <<'EOF'          # Or pipe multi-line commands / JSON array via stdin (failed steps report top_app)
 open com.example.app
@@ -114,7 +121,7 @@ EOF
 
 ## Multi-Device, Slow-Device & JSON Mode
 
-- Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`), and isolate parallel agent runs with `-S <session>` / `--session <session>` (or `AAP_SESSION`, max 32 alphanumeric/`_`/`-` chars; isolates daemon socket, tree cache, and recording state while keeping default paths unchanged when omitted).
+- Target a specific device with `-s <serial>` (or set `ANDROID_SERIAL`), target a specific display with `-d <display_id>` / `--display <display_id>`, and isolate parallel agent runs with `-S <session>` / `--session <session>` (or `AAP_SESSION`, max 32 alphanumeric/`_`/`-` chars; isolates daemon socket, tree cache, and recording state while keeping default paths unchanged when omitted).
 - Pass `--no-daemon` (or `AAP_NO_DAEMON=1`) to bypass a running local daemon for a specific call. `aap unlock` (and any `aap batch` referencing `unlock` / `--pin-env`) always bypasses the daemon automatically so PIN environment variables never leave the local process.
 - On multi-step debugging sessions, run `aap daemon start --stream` once (or combine steps with `aap batch`) to cut 5-step end-to-end latency from ~4.9s down to **~1.5–2.0s**, enable ~1–5ms `scrcpy` control taps/swipes/typing, and unlock 0-extra-load `FrameSlot` snaps & `--wait-stable` convergence (static live screens converge immediately with `final_mad=0.0` without `adb screencap` fallback). Use `aap daemon status --check` in scripts to test readiness cleanly by exit code.
 - On laggy/low-end devices or heavy emulators, pass `--slow` (or `--timeout-scale 2.5` / `AAP_TIMEOUT_SCALE=2.0`) before the subcommand (`aap --slow click --text "设置"`): scales waits, dynamic bounds-stability settling, input-focus polling, and scroll settling without slowing down fast devices.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from dataclasses import asdict
 from typing import Any, Optional
@@ -17,6 +18,7 @@ from .actions import (
     perform_click,
     perform_swipe,
     perform_type,
+    perform_verify,
     press_key,
     scroll_to_element,
     wait_for_condition,
@@ -39,24 +41,45 @@ SNAP_PRESETS: dict[str, tuple[int, int]] = {
 }
 
 AGENT_CHEAT_SHEET = """# Android Autopilot (aap) — Compact Agent Cheat Sheet
-Global: aap [-s SERIAL] [-S SESSION] [--json] [--slow] [--no-daemon] <cmd>
+Global: aap [-s SERIAL] [-S SESSION] [-d DISPLAY] [--json] [--slow] [--no-daemon] <cmd>
 Inspect:
   tree [-i] [--max N] [--settle|--settle-ms MS] [--dump-timeout S] [--include-occluded|--include-offscreen]
   observe [-i|--all-nodes] [--preset agent|fast|standard] [--recheck-ms MS] [--dump-timeout S] [--force-snap]
   state [--pkg PKG] [--no-notifs] [--log-lines N] | notifs [--pkg PKG] | logcat [--pkg PKG] [-n N] [-l E]
   snap [--som] [--preset agent|fast|standard] [--max-width W] [--quality Q] [--dump-timeout S] [-o PATH]
 Act:
-  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
-  type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--clear] [--enter] [--restore-ime|--keep-ime]
-  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--id ID|--index N] [--wait-stable] [-o PATH]
+  click (--index N|--label L|--text T|--desc D|--id ID|--xy X,Y) [--state ST] [--space screen|capture] [--guard-ref ID|PATH] [--wait-stable] [-o PATH]
+  type "TEXT" [--index N|--id ID|--label L|--xy X,Y] [--state ST] [--space screen|capture] [--clear] [--enter] [--restore-ime|--keep-ime]
+  swipe (up|down|left|right|--from X1,Y1 --to X2,Y2) [--state ST] [--space screen|capture] [--id ID|--index N] [--wait-stable] [-o PATH]
   scroll-to (--label L|--text T|--id ID) [--direction up|down|left|right] [--scale R] [--duration-ms MS] [--click]
   key (back|home|recent|enter|wakeup|unlock|sleep|del) | open (PKG|PKG/.Act|uri://) [--cold|--restart]
-Wait, Record & Batch:
+Wait, Verify, Record & Batch:
   wait (--text T|--label L|--id ID|--activity ACT|--pkg PKG|--wait-stable) [--roi x,y,w,h] [--settle] [-o PATH]
-  record (start [-o MP4] [--max-size 540] [--fps 20] [--annotate]|stop|status|analyze MP4)
-  batch -c 'cmd1; sleep 0.3; cmd2' [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
-Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream]|stream|status [--check]|stop)
+  verify --pkg PKG [--mark|--since-state ST] [--text T|--id ID|--label L] | record (start [-o MP4] [--annotate]|stop|status|analyze MP4)
+  batch -c 'cmd1; sleep 0.3; cmd2' [--verify-pkg PKG] [--continue-on-error] [--stop-on-opaque] (-f file or stdin; `sleep <sec>`)
+Setup: doctor | devices | prep [--restore] | unlock [--pin-env VAR] | daemon (start [--stream] [--policy FILE]|stream|status [--check]|stop)
 Env: ANDROID_SERIAL, AAP_SESSION, AAP_TIMEOUT_SCALE, AAP_DUMP_TIMEOUT, AAP_LOCK_TIMEOUT, AAP_SNAP_PRESET=agent, AAP_SNAP_MAX_WIDTH=720"""
+
+
+_OUTCOME_LOCAL = threading.local()
+
+
+def clear_last_cmd_outcome() -> None:
+    _OUTCOME_LOCAL.last_outcome = None
+
+
+def record_last_cmd_outcome(error_code: Optional[str], blocked: bool = False) -> None:
+    if error_code or blocked:
+        _OUTCOME_LOCAL.last_outcome = {
+            "error_code": str(error_code) if error_code else None,
+            "blocked": bool(blocked),
+        }
+
+
+def consume_last_cmd_outcome() -> Optional[dict[str, Any]]:
+    val = getattr(_OUTCOME_LOCAL, "last_outcome", None)
+    _OUTCOME_LOCAL.last_outcome = None
+    return val
 
 
 def _parse_optional_env_int(name: str) -> Optional[int]:
@@ -160,6 +183,23 @@ def _parse_roi_opt(raw: Optional[str]) -> Optional[tuple[float, float, float, fl
         raise click.BadParameter(str(exc), param_hint="--roi") from exc
 
 
+def _exit_if_blocked(
+    res: dict[str, Any],
+    state: ContextState,
+    *,
+    default_code: str = "action_blocked",
+    default_msg: str = "Action aborted.",
+) -> None:
+    if not (res.get("blocked") or not res.get("ok")):
+        return
+    code = str(res.get("error_code") or default_code)
+    detail = str(res.get("error") or res.get("message") or default_msg)
+    extra = f" (saved: {res['on_change_path']})" if res.get("on_change_path") else ""
+    record_last_cmd_outcome(code, blocked=bool(res.get("blocked")))
+    _emit(res, state.as_json, f"[BLOCKED] {code}: {detail}{extra}")
+    sys.exit(1)
+
+
 class ContextState:
     def __init__(
         self,
@@ -167,11 +207,13 @@ class ContextState:
         as_json: bool,
         timeout_scale: float = 1.0,
         session: Optional[str] = None,
+        display_id: int = 0,
     ) -> None:
         self.serial = serial
         self.as_json = as_json
         self.timeout_scale = max(0.5, float(timeout_scale))
         self.session = normalize_session_name(session) or None
+        self.display_id = int(display_id or 0)
 
 
 class _AutopilotGroup(click.Group):
@@ -179,6 +221,7 @@ class _AutopilotGroup(click.Group):
         try:
             return super().invoke(ctx)
         except DeviceLockTimeoutError as exc:
+            record_last_cmd_outcome(exc.error_code, blocked=True)
             state = ctx.obj if isinstance(ctx.obj, ContextState) else None
             if state is not None and state.as_json:
                 _emit(
@@ -217,6 +260,15 @@ pass_state = click.make_pass_decorator(ContextState)
     default=None,
     help="Isolated session name (alphanumeric/_/-, max 32 chars; isolates daemon socket, tree cache, and recording state).",
 )
+@click.option(
+    "-d",
+    "--display",
+    "display_id",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Target Android display ID (default: 0).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
 @click.option(
     "--timeout-scale",
@@ -233,6 +285,7 @@ def cli(
     ctx: click.Context,
     serial: Optional[str],
     session: Optional[str],
+    display_id: int,
     as_json: bool,
     timeout_scale: float,
     slow: bool,
@@ -261,6 +314,7 @@ def cli(
         as_json=as_json,
         timeout_scale=effective_scale,
         session=norm_session,
+        display_id=display_id,
     )
 
 
@@ -426,6 +480,11 @@ def tree(
     t0 = time.perf_counter()
     serial, d = connect_u2(state.serial)
     eff_settle_ms = settle_ms if settle_ms > 0 else (250 if settle else 0)
+    tree_scope_kw: dict[str, Any] = {}
+    if state.session is not None:
+        tree_scope_kw["session"] = state.session
+    if state.display_id != 0:
+        tree_scope_kw["display_id"] = state.display_id
     try:
         res = dump_ui_tree_detailed(
             serial,
@@ -438,9 +497,12 @@ def tree(
             include_occluded=include_occluded,
             settle_ms=eff_settle_ms,
             dump_timeout=dump_timeout,
+            **tree_scope_kw,
         )
     except HierarchyTimeoutError as exc:
         from .vision import capture_snapshot
+
+        record_last_cmd_outcome("hierarchy_timeout", blocked=False)
 
         fallback_snap: Optional[dict[str, Any]] = None
         try:
@@ -502,22 +564,23 @@ def tree(
     warnings = res["warnings"]
     meta = res["meta"]
     quality = res["quality"]
+    state_id = res.get("state_id")
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     if state.as_json:
-        _emit(
-            {
-                "ok": True,
-                "serial": serial,
-                "count": len(elements),
-                "meta": meta,
-                "quality": quality,
-                "warnings": warnings,
-                "elapsed_ms": elapsed_ms,
-                "elements": [asdict(e) for e in elements],
-            },
-            True,
-        )
+        json_payload: dict[str, Any] = {
+            "ok": True,
+            "serial": serial,
+            "count": len(elements),
+            "meta": meta,
+            "quality": quality,
+            "warnings": warnings,
+            "elapsed_ms": elapsed_ms,
+            "elements": [asdict(e) for e in elements],
+        }
+        if state_id:
+            json_payload["state_id"] = state_id
+        _emit(json_payload, True)
         return
 
     filtered_notes: list[str] = []
@@ -526,8 +589,9 @@ def tree(
     if meta.get("occluded_filtered"):
         filtered_notes.append(f"{meta['occluded_filtered']} occluded")
     suffix = f" [filtered: {', '.join(filtered_notes)}]" if filtered_notes else ""
+    state_tag = f" [state={state_id}]" if state_id else ""
 
-    lines = [f"# {len(elements)} elements ({elapsed_ms} ms){suffix} — use `aap click --index N` or `--label`"]
+    lines = [f"# {len(elements)} elements ({elapsed_ms} ms){suffix}{state_tag} — use `aap click --index N` or `--label`"]
     for warn in warnings:
         lines.append(f"[WARN] {warn['code']}: {warn['message']} -> {warn['hint']}")
     lines.extend(e.format_line() for e in elements)
@@ -557,6 +621,14 @@ def tree(
 @click.option("--mad-threshold", type=float, default=1.5, show_default=True, help="MAD convergence threshold for --wait-stable.")
 @click.option("--out", "-o", "output_path", default=None, help="Save converged final frame directly when --wait-stable is set.")
 @click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex (default: AAP_LOCK_TIMEOUT or 10s).")
+@click.option("--state", "state_id", default=None, help="Bind click to an observed state_id token (e.g. st_xxxxxxxx) for OCC pre-check.")
+@click.option(
+    "--space",
+    type=click.Choice(["screen", "capture"], case_sensitive=False),
+    default="screen",
+    show_default=True,
+    help="Coordinate space for --xy: physical 'screen' pixels or downscaled 'capture' pixels.",
+)
 @pass_state
 def click_cmd(
     state: ContextState,
@@ -582,6 +654,8 @@ def click_cmd(
     mad_threshold: float,
     output_path: Optional[str],
     lock_timeout: Optional[float],
+    state_id: Optional[str],
+    space: str,
 ) -> None:
     """Click an element by cached index, resource-id, text, content-desc, universal label, or raw x,y."""
     parsed_xy = _parse_xy(xy, "--xy")
@@ -592,6 +666,15 @@ def click_cmd(
         d = None
     else:
         serial, d = connect_u2(state.serial)
+    extra_kw: dict[str, Any] = {}
+    if state_id is not None:
+        extra_kw["state_id"] = state_id
+    if space.lower() != "screen":
+        extra_kw["space"] = space.lower()
+    if state.session is not None:
+        extra_kw["session"] = state.session
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = perform_click(
         serial,
         d,
@@ -618,26 +701,28 @@ def click_cmd(
         mad_threshold=mad_threshold,
         out_path=output_path,
         lock_timeout=lock_timeout,
+        **extra_kw,
     )
-    if res.get("blocked") or not res.get("ok"):
-        code = res.get("error_code", "click_blocked")
-        detail = res.get("error", "Click aborted by guard.")
-        extra = f" (saved: {res['on_change_path']})" if res.get("on_change_path") else ""
-        _emit(res, state.as_json, f"[BLOCKED] {code}: {detail}{extra}")
-        sys.exit(1)
+    _exit_if_blocked(res, state, default_code="click_blocked", default_msg="Click aborted by guard.")
 
     extra_parts: list[str] = []
     if res.get("guard"):
         g = res["guard"]
         if "roi_mad" in g:
             extra_parts.append(f"guard=ok(roi_mad={g['roi_mad']})")
+    if res.get("state_check"):
+        sc = res["state_check"]
+        extra_parts.append(f"state={sc.get('tier', 'ok')}")
     if res.get("wait_stable"):
         ws = res["wait_stable"]
         extra_parts.append(f"stable={ws['stable']}({ws['elapsed_ms']}ms)")
     if res.get("screenshot"):
         extra_parts.append(f"saved={res['screenshot']}")
     suffix = f" [{' '.join(extra_parts)}]" if extra_parts else ""
-    _emit(res, state.as_json, f"Clicked {res['target']} via {res['method']} ({res['elapsed_ms']} ms){suffix}")
+    msg = f"Clicked {res['target']} via {res['method']} ({res['elapsed_ms']} ms){suffix}"
+    if res.get("coord_space_warning") and not state.as_json:
+        msg = f"{msg}\n[WARN] {res['coord_space_warning']}"
+    _emit(res, state.as_json, msg)
 
 
 cli.add_command(click_cmd, name="click")
@@ -660,6 +745,14 @@ cli.add_command(click_cmd, name="click")
 )
 @click.option("--use-ime", is_flag=True, help="Force uiautomator2 IME input even for pure ASCII text.")
 @click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
+@click.option("--state", "state_id", default=None, help="Bind typing focus to an observed state_id token.")
+@click.option(
+    "--space",
+    type=click.Choice(["screen", "capture"], case_sensitive=False),
+    default="screen",
+    show_default=True,
+    help="Coordinate space for --xy: physical 'screen' pixels or downscaled 'capture' pixels.",
+)
 @pass_state
 def type_cmd(
     state: ContextState,
@@ -674,6 +767,8 @@ def type_cmd(
     restore_ime: bool,
     use_ime: bool,
     lock_timeout: Optional[float],
+    state_id: Optional[str],
+    space: str,
 ) -> None:
     """Type ASCII or Unicode/Chinese text (auto-records original IME; pure ASCII skips IME switching)."""
     parsed_xy = _parse_xy(xy, "--xy")
@@ -693,6 +788,14 @@ def type_cmd(
     else:
         serial, d = connect_u2(state.serial)
     extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    if state_id is not None:
+        extra_kw["state_id"] = state_id
+    if space.lower() != "screen":
+        extra_kw["space"] = space.lower()
+    if state.session is not None:
+        extra_kw["session"] = state.session
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = perform_type(
         serial,
         d,
@@ -709,7 +812,11 @@ def type_cmd(
         timeout_scale=state.timeout_scale,
         **extra_kw,
     )
-    _emit(res, state.as_json, f"Typed {res['typed_len']} chars ({res['elapsed_ms']} ms)")
+    _exit_if_blocked(res, state, default_code="type_blocked", default_msg="Type aborted.")
+    msg = f"Typed {res['typed_len']} chars ({res['elapsed_ms']} ms)"
+    if res.get("coord_space_warning") and not state.as_json:
+        msg = f"{msg}\n[WARN] {res['coord_space_warning']}"
+    _emit(res, state.as_json, msg)
 
 
 @cli.command()
@@ -728,6 +835,14 @@ def type_cmd(
 @click.option("--mad-threshold", type=float, default=1.5, show_default=True, help="MAD convergence threshold for --wait-stable.")
 @click.option("--out", "-o", "output_path", default=None, help="Save converged final frame directly when --wait-stable is set.")
 @click.option("--lock-timeout", type=float, default=None, help="Max seconds to wait for device write mutex.")
+@click.option("--state", "state_id", default=None, help="Bind swipe to an observed state_id token.")
+@click.option(
+    "--space",
+    type=click.Choice(["screen", "capture"], case_sensitive=False),
+    default="screen",
+    show_default=True,
+    help="Coordinate space for --from/--to: physical 'screen' pixels or downscaled 'capture' pixels.",
+)
 @pass_state
 def swipe(
     state: ContextState,
@@ -746,6 +861,8 @@ def swipe(
     mad_threshold: float,
     output_path: Optional[str],
     lock_timeout: Optional[float],
+    state_id: Optional[str],
+    space: str,
 ) -> None:
     """Swipe full screen, inside a specific control/wheel (`--id`/`--index`), or between `--from` & `--to`."""
     from_xy = _parse_xy(from_raw, "--from")
@@ -761,6 +878,15 @@ def swipe(
     else:
         serial, d = connect_u2(state.serial)
 
+    extra_kw: dict[str, Any] = {}
+    if state_id is not None:
+        extra_kw["state_id"] = state_id
+    if space.lower() != "screen":
+        extra_kw["space"] = space.lower()
+    if state.session is not None:
+        extra_kw["session"] = state.session
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = perform_swipe(
         d,
         direction=direction,
@@ -779,14 +905,19 @@ def swipe(
         mad_threshold=mad_threshold,
         out_path=output_path,
         lock_timeout=lock_timeout,
+        **extra_kw,
     )
+    _exit_if_blocked(res, state, default_code="swipe_blocked", default_msg="Swipe aborted.")
     extra = ""
     if res.get("wait_stable"):
         ws = res["wait_stable"]
         extra = f" [stable={ws['stable']}({ws['elapsed_ms']}ms)]"
         if res.get("screenshot"):
             extra += f" [saved={res['screenshot']}]"
-    _emit(res, state.as_json, f"Swiped {res['direction']} {res['from']} -> {res['to']} ({res['elapsed_ms']} ms){extra}")
+    msg = f"Swiped {res['direction']} {res['from']} -> {res['to']} ({res['elapsed_ms']} ms){extra}"
+    if res.get("coord_space_warning") and not state.as_json:
+        msg = f"{msg}\n[WARN] {res['coord_space_warning']}"
+    _emit(res, state.as_json, msg)
 
 
 @cli.command(name="scroll-to")
@@ -827,6 +958,10 @@ def scroll_to_cmd(
         raise click.BadParameter(f"--scale must be between 0.1 and 0.95, got {scale}")
     serial, d = connect_u2(state.serial)
     extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    if state.session is not None:
+        extra_kw["session"] = state.session
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = scroll_to_element(
         d,
         text=text,
@@ -846,6 +981,7 @@ def scroll_to_cmd(
         duration_ms=duration_ms,
         **extra_kw,
     )
+    _exit_if_blocked(res, state, default_code="scroll_to_blocked", default_msg="Scroll-to aborted.")
     _emit(res, state.as_json, f"Found after {res['swipes']} swipes ({res['elapsed_ms']} ms)")
 
 
@@ -972,8 +1108,12 @@ def key(state: ContextState, key_name: str, lock_timeout: Optional[float]) -> No
     """Press a system key (back, home, recent, enter, wakeup, unlock, volume_up, power, ...)."""
     serial = resolve_serial(state.serial)
     extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = press_key(serial, None, key_name, **extra_kw)
-    if res["key"] == "unlock":
+    if res.get("blocked"):
+        _exit_if_blocked(res, state, default_code="key_blocked", default_msg="Key press aborted.")
+    if res.get("key") == "unlock":
         if res["ok"]:
             detail = "already_unlocked" if res.get("already_unlocked") else f"dismissed via {res.get('method', 'auto')}"
         else:
@@ -991,7 +1131,8 @@ def key(state: ContextState, key_name: str, lock_timeout: Optional[float]) -> No
     else:
         msg = f"Pressed {res['key']} ({res['elapsed_ms']} ms)"
     _emit(res, state.as_json, msg)
-    if res["key"] == "unlock" and not res["ok"]:
+    if res.get("key") == "unlock" and not res["ok"]:
+        record_last_cmd_outcome(res.get("error_code") or "unlock_failed", blocked=False)
         sys.exit(1)
 
 
@@ -1009,7 +1150,10 @@ def open_cmd(state: ContextState, target: str, cold: bool, restart: bool, lock_t
     else:
         serial, d = connect_u2(state.serial)
     extra_kw: dict[str, Any] = {"lock_timeout": lock_timeout} if lock_timeout is not None else {}
+    if state.display_id != 0:
+        extra_kw["display_id"] = state.display_id
     res = open_target(serial, d, target, cold=cold, restart=restart, **extra_kw)
+    _exit_if_blocked(res, state, default_code="open_blocked", default_msg="Open aborted.")
     if res.get("restarted"):
         msg = f"Opened {res['target']} [{res['mode']}, restart] ({res['elapsed_ms']} ms)"
     elif res.get("cold_launch"):
@@ -1075,6 +1219,11 @@ def snap(
     else:
         serial = resolve_serial(state.serial)
         d = None
+    snap_scope_kw: dict[str, Any] = {}
+    if state.session is not None:
+        snap_scope_kw["session"] = state.session
+    if state.display_id != 0:
+        snap_scope_kw["display_id"] = state.display_id
     res = capture_snapshot(
         serial,
         d,
@@ -1085,6 +1234,7 @@ def snap(
         include_occluded=include_occluded,
         include_disabled=include_disabled,
         dump_timeout=dump_timeout,
+        **snap_scope_kw,
     )
     elements = res.pop("elements", [])
     if state.as_json:
@@ -1164,6 +1314,11 @@ def observe(
         default_quality=75,
     )
     serial, d = connect_u2(state.serial)
+    obs_scope_kw: dict[str, Any] = {}
+    if state.session is not None:
+        obs_scope_kw["session"] = state.session
+    if state.display_id != 0:
+        obs_scope_kw["display_id"] = state.display_id
     res = observe_screen(
         serial,
         d,
@@ -1178,6 +1333,7 @@ def observe(
         timeout_scale=state.timeout_scale,
         recheck_delay_ms=recheck_ms,
         dump_timeout=dump_timeout,
+        **obs_scope_kw,
     )
     elements = res.pop("elements", [])
     if state.as_json:
@@ -1187,7 +1343,10 @@ def observe(
 
     recheck_tag = " [rechecked]" if res.get("rechecked") else ""
     degraded_tag = " [degraded]" if res.get("degraded") else ""
-    lines = [f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms){recheck_tag}{degraded_tag}"]
+    state_tag = f" [state={res['state_id']}]" if res.get("state_id") else ""
+    lines = [
+        f"# Observe [{res['mode']}]: {len(elements)} elements ({res['elapsed_ms']} ms){recheck_tag}{degraded_tag}{state_tag}"
+    ]
     seen_warn_codes: set[str] = set()
     for warn in res.get("warnings", []):
         code = str(warn.get("code") or "")
@@ -1222,12 +1381,16 @@ def state_cmd(state: ContextState, package: Optional[str], no_notifs: bool, log_
     """Inspect device state: top activity, pixel screen size, orientation, wake state, notifications, recent errors."""
     eff_log_lines = log_lines if log_lines is not None else (15 if state.as_json else 0)
     serial = resolve_serial(state.serial)
+    state_kw: dict[str, Any] = {}
+    if state.display_id != 0:
+        state_kw["display_id"] = state.display_id
     res = inspect_device_state(
         serial,
         None,
         package=package,
         include_notifications=not no_notifs,
         log_lines=eff_log_lines,
+        **state_kw,
     )
     if state.as_json:
         _emit(res, True)
@@ -1291,12 +1454,76 @@ def install(state: ContextState, apk_path: str, launch: Optional[str]) -> None:
     _emit(payload, state.as_json, f"Installed {apk_path} -> {payload['output']} ({payload['elapsed_ms']} ms)")
 
 
+@cli.command(name="verify")
+@click.option("--pkg", "package", required=True, help="Target application package name to verify.")
+@click.option("--mark", is_flag=True, default=False, help="Record a device-clock process checkpoint and exit.")
+@click.option("--since-state", default=None, help="Optional state_id token to anchor logcat crash window.")
+@click.option("--text", "-t", default=None, help="Require a visible element matching text.")
+@click.option("--id", "id_str", default=None, help="Require a visible element matching resource-id.")
+@click.option("--label", "-l", default=None, help="Require a visible element matching text or content-desc.")
+@pass_state
+def verify_cmd(
+    state: ContextState,
+    package: str,
+    mark: bool,
+    since_state: Optional[str],
+    text: Optional[str],
+    id_str: Optional[str],
+    label: Optional[str],
+) -> None:
+    """Verify app health & live UI state (device-clock crash/ANR logcat, PID restart, UI assertion & visual health)."""
+    if mark:
+        serial = resolve_serial(state.serial)
+        d = None
+    else:
+        serial, d = connect_u2(state.serial)
+    res = perform_verify(
+        serial,
+        package,
+        d=d,
+        mark=mark,
+        text=text,
+        id_str=id_str,
+        label=label,
+        since_state=since_state,
+        session=state.session,
+        display_id=state.display_id,
+    )
+    if state.as_json:
+        _emit(res, True)
+    elif mark:
+        click.echo(
+            f"Verify checkpoint marked for {package} "
+            f"(epoch={res['device_epoch']}, pids={res['pids']}, {res['elapsed_ms']} ms)"
+        )
+    else:
+        ph = res.get("process_health") or {}
+        vh = res.get("visual_health")
+        vh_note = ""
+        if isinstance(vh, dict):
+            vh_note = (
+                f" | visual(black={vh.get('black_frame_count', 0)}, "
+                f"white={vh.get('white_frame_count', 0)}, flash={vh.get('flash_count', 0)})"
+            )
+        st_note = f" [state={res['final_state_id']}]" if res.get("final_state_id") else ""
+        click.echo(
+            f"Verify {str(res.get('verdict', 'fail')).upper()} for {package}{st_note} "
+            f"[ui={res.get('ui_verified')}, restarted={ph.get('pid_restarted')}, "
+            f"fatal={ph.get('fatal_count', 0)}, anr={ph.get('anr_count', 0)}]{vh_note} "
+            f"({res['elapsed_ms']} ms)"
+        )
+    if not res.get("ok"):
+        record_last_cmd_outcome("verify_failed", blocked=False)
+        sys.exit(1)
+
+
 @cli.command(name="batch")
 @click.argument("script_file", required=False, default=None)
 @click.option("-c", "--commands", "commands_text", default=None, help="Inline semicolon/newline-separated commands or JSON array.")
 @click.option("-f", "--file", "file_path", default=None, help="Read steps from file path or '-' for stdin (lines or JSON array).")
 @click.option("--continue-on-error", is_flag=True, help="Keep running subsequent steps if a step fails.")
 @click.option("--stop-on-opaque", is_flag=True, default=False, help="Stop batch immediately and capture a screenshot if opaque_ui_surface is detected.")
+@click.option("--verify-pkg", default=None, help="Record checkpoint before step 1 and run `aap verify --pkg PKG` after completion.")
 @pass_state
 def batch_cmd(
     state: ContextState,
@@ -1305,6 +1532,7 @@ def batch_cmd(
     file_path: Optional[str],
     continue_on_error: bool,
     stop_on_opaque: bool,
+    verify_pkg: Optional[str],
 ) -> None:
     """Execute multiple aap steps in a single process reusing one uiautomator2 connection.
 
@@ -1327,6 +1555,13 @@ def batch_cmd(
             raise click.UsageError("Provide steps via `-c \"cmd1; cmd2\"`, `-f file`, or pipe via stdin (`aap batch -`).")
 
     steps = parse_batch_steps(commands_text=commands_text, file_path=resolved_file)
+    batch_extra: dict[str, Any] = {}
+    if verify_pkg:
+        batch_extra["verify_pkg"] = verify_pkg
+    if state.session is not None:
+        batch_extra["session"] = state.session
+    if state.display_id != 0:
+        batch_extra["display_id"] = state.display_id
     res = run_batch(
         cli,
         steps=steps,
@@ -1335,6 +1570,7 @@ def batch_cmd(
         continue_on_error=continue_on_error,
         step_json=state.as_json,
         stop_on_opaque=stop_on_opaque,
+        **batch_extra,
     )
     if state.as_json:
         _emit(res, True)
@@ -1354,6 +1590,19 @@ def batch_cmd(
                 top_str = format_top_app(r["top_app"])
                 if top_str:
                     lines.append(f"    Top app: {top_str}")
+        if res.get("aborted_speculative_tail"):
+            lines.append(
+                f"# Aborted speculative tail at step {res.get('aborted_at_step')} "
+                f"(skipped {res.get('skipped_tail_count', 0)} step(s))"
+            )
+        if res.get("evidence_receipt"):
+            rc = res["evidence_receipt"]
+            ph = rc.get("process_health") or {}
+            lines.append(
+                f"# Verify {str(rc.get('verdict', 'fail')).upper()} ({rc.get('package')}): "
+                f"ui={rc.get('ui_verified')} restarted={ph.get('pid_restarted')} "
+                f"fatal={ph.get('fatal_count', 0)} anr={ph.get('anr_count', 0)}"
+            )
         if res.get("stopped_on_opaque"):
             lines.append(
                 f"# Stopped on {res.get('stopped_reason', 'opaque_ui_surface')} at step {res.get('stopped_at_step')} "
@@ -1381,6 +1630,13 @@ def daemon() -> None:
 @click.option("--stream", is_flag=True, default=False, help="Also start a low-overhead background video stream into memory FrameSlot.")
 @click.option("--stream-max-size", type=int, default=540, show_default=True, help="Max video dimension in pixels for background stream.")
 @click.option("--stream-fps", type=int, default=15, show_default=True, help="Target FPS for background stream.")
+@click.option(
+    "--policy",
+    "policy_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Path to an immutable JSON DaemonPolicy file enforced inside the host daemon.",
+)
 @pass_state
 def daemon_start(
     state: ContextState,
@@ -1389,8 +1645,9 @@ def daemon_start(
     stream: bool,
     stream_max_size: int,
     stream_fps: int,
+    policy_path: Optional[str],
 ) -> None:
-    """Start the local background daemon (optionally with `--stream` for instant FrameSlot snaps & recording)."""
+    """Start the local background daemon (optionally with `--stream` and `--policy` safety gate)."""
     from .daemon import start_daemon
 
     stream_serial = state.serial
@@ -1410,7 +1667,15 @@ def daemon_start(
     }
     if state.session:
         start_kw["session"] = state.session
+    if policy_path is not None:
+        start_kw["policy_path"] = policy_path
     res = start_daemon(**start_kw)
+    if not res.get("ok", True):
+        code = str(res.get("error_code") or "daemon_start_failed")
+        detail = str(res.get("message") or res.get("error") or "Failed to start daemon.")
+        record_last_cmd_outcome(code, blocked=(code == "daemon_policy_mismatch"))
+        _emit(res, state.as_json, f"[ERROR] {code}: {detail}")
+        sys.exit(1)
     stream_res = res.get("stream")
     stream_failed = isinstance(stream_res, dict) and not stream_res.get("ok", True)
     if stream_failed:
@@ -1426,10 +1691,11 @@ def daemon_start(
         sys.exit(1)
 
     stream_note = f", stream=on({stream_max_size}px@{stream_fps}fps)" if stream else ""
+    policy_note = f", policy={res['policy_hash']}" if res.get("policy_active") and res.get("policy_hash") else ""
     msg = (
-        f"Daemon already running (pid={res.get('pid')}, socket={res['socket']}{stream_note})"
+        f"Daemon already running (pid={res.get('pid')}, socket={res['socket']}{stream_note}{policy_note})"
         if res.get("already_running")
-        else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}, idle_timeout={idle_timeout}s{stream_note})"
+        else f"Daemon started (pid={res.get('pid')}, socket={res['socket']}, idle_timeout={idle_timeout}s{stream_note}{policy_note})"
     )
     _emit(res, state.as_json, msg)
 
@@ -1468,10 +1734,11 @@ def daemon_status_cmd(state: ContextState, check: bool) -> None:
 
         stream_s = ", ".join(_fmt_stream(k, v) for k, v in streams.items()) or "(none)"
         rec_s = ", ".join(recordings.keys()) or "(none)"
+        pol_part = f", policy={res['policy_hash']}" if res.get("policy_active") and res.get("policy_hash") else ""
         click.echo(
             f"Daemon RUNNING (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
             f"requests={res.get('requests_served')}, cached_u2={cached}, "
-            f"streams={stream_s}, recordings={rec_s}, socket={res['socket']})"
+            f"streams={stream_s}, recordings={rec_s}{pol_part}, socket={res['socket']})"
         )
     else:
         click.echo(f"Daemon STOPPED (socket={res['socket']})")
@@ -1726,7 +1993,9 @@ def record_analyze(
 
 def main() -> None:
     try:
-        cli(standalone_mode=False)
+        rv = cli(standalone_mode=False)
+        if isinstance(rv, int) and not isinstance(rv, bool) and rv != 0:
+            sys.exit(rv)
     except click.exceptions.Exit as exc:
         sys.exit(exc.exit_code)
     except click.ClickException as exc:

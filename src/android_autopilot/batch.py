@@ -77,6 +77,11 @@ _FLAG_ALIASES = {
     "fps": "--fps",
     "analyze": "--analyze",
     "annotate": "--annotate",
+    "state": "--state",
+    "state_id": "--state",
+    "space": "--space",
+    "verify_pkg": "--verify-pkg",
+    "since_state": "--since-state",
 }
 
 _FALSE_FLAG_ALIASES = {
@@ -95,6 +100,21 @@ _SNAPSHOT_LINE_PATTERNS = (
     re.compile(r"Fallback snapshot:\s*(.+?)\s+\(\d+x\d+"),
     re.compile(r"Fallback snapshot:\s*(\S+)"),
 )
+
+_HARD_ABORT_ERROR_CODES = frozenset(
+    {
+        "guard_fg_app_changed",
+        "guard_roi_changed",
+        "stale_state_ref",
+        "blocked_by_new_window",
+        "blocked_by_pkg_policy",
+        "blocked_by_label_policy",
+        "uncertain_action_outcome",
+        "device_busy",
+    }
+)
+_TEXT_ERROR_CODE_RE = re.compile(r"^\[(?:BLOCKED|ERROR)\]\s+([a-z0-9_]+):", re.MULTILINE)
+_STDERR_ERROR_CODE_RE = re.compile(r"Error\s+\[([a-z0-9_]+)\]:")
 
 
 def _split_inline_commands(text: str) -> list[str]:
@@ -361,8 +381,12 @@ def run_batch(
     step_json: bool = False,
     capture_top_app_on_error: bool = True,
     stop_on_opaque: bool = False,
+    verify_pkg: Optional[str] = None,
+    session: Optional[str] = None,
+    display_id: int = 0,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
+    eff_display = int(display_id or 0)
     if not steps:
         return {
             "ok": True,
@@ -389,8 +413,17 @@ def run_batch(
     resolved_serial = serial
     if resolved_serial is None:
         non_sleep = [toks for toks, _ in normalized_steps if toks and toks[0] not in ("sleep", "devices")]
-        if non_sleep:
+        if non_sleep or verify_pkg:
             resolved_serial = resolve_serial(None)
+
+    if verify_pkg and resolved_serial:
+        from .inspect import capture_process_checkpoint, save_verify_checkpoint
+
+        try:
+            init_cp = capture_process_checkpoint(resolved_serial, verify_pkg)
+            save_verify_checkpoint(resolved_serial, verify_pkg, init_cp, session=session)
+        except Exception:
+            pass
 
     results: list[dict[str, Any]] = []
     snapshots: list[str] = []
@@ -402,6 +435,9 @@ def run_batch(
     stopped_at_step: Optional[int] = None
     skipped_steps = 0
     opaque_snapshot: Optional[str] = None
+    aborted_speculative_tail = False
+    aborted_at_step: Optional[int] = None
+    skipped_tail_count = 0
 
     def _record_snapshot(path: str) -> None:
         if path and path not in snapshots:
@@ -434,20 +470,31 @@ def run_batch(
         full_argv: list[str] = ["--no-daemon"]
         if resolved_serial:
             full_argv.extend(["-s", resolved_serial])
+        if session:
+            full_argv.extend(["-S", session])
+        if eff_display != 0:
+            full_argv.extend(["-d", str(eff_display)])
         if timeout_scale != 1.0:
             full_argv.extend(["--timeout-scale", str(timeout_scale)])
         if step_json:
             full_argv.append("--json")
         full_argv.extend(argv_tokens)
 
+        from . import cli as cli_mod
+
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         step_ok = True
         error_msg: Optional[str] = None
+        outcome: Optional[dict[str, Any]] = None
 
+        cli_mod.clear_last_cmd_outcome()
         try:
             with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                cli_group.main(args=full_argv, prog_name="aap", standalone_mode=False)
+                rv = cli_group.main(args=full_argv, prog_name="aap", standalone_mode=False)
+            if isinstance(rv, int) and not isinstance(rv, bool) and rv != 0:
+                step_ok = False
+                error_msg = err_buf.getvalue().strip() or f"Exited with code {rv}"
         except click.exceptions.Exit as exc:
             if exc.exit_code != 0:
                 step_ok = False
@@ -460,9 +507,12 @@ def run_batch(
         except Exception as exc:
             step_ok = False
             error_msg = str(exc)
+        finally:
+            outcome = cli_mod.consume_last_cmd_outcome()
 
         dt = round((time.perf_counter() - t_attempt) * 1000, 1)
         stdout_text = out_buf.getvalue().strip()
+        stderr_text = err_buf.getvalue().strip()
         attempt_entry: dict[str, Any] = {
             "step": idx,
             "cmd": argv_tokens,
@@ -483,19 +533,61 @@ def run_batch(
             step_ok = False
             attempt_entry["ok"] = False
             if not error_msg:
-                error_msg = str(data_obj.get("error") or "Step returned ok=False")
+                error_msg = str(data_obj.get("error") or data_obj.get("message") or "Step returned ok=False")
 
-        if not step_ok and isinstance(data_obj, dict) and data_obj.get("error_code"):
-            attempt_entry["error_code"] = data_obj["error_code"]
-            if error_msg and error_msg.startswith("Exited with code") and data_obj.get("error"):
-                error_msg = f"[{data_obj['error_code']}] {data_obj['error']}"
-        elif not step_ok and isinstance(attempt_entry.get("output"), str) and "hierarchy_timeout" in attempt_entry["output"]:
-            attempt_entry["error_code"] = "hierarchy_timeout"
+        # Extract structured error_code & blocked flag from:
+        # (1) parsed JSON data_obj, (2) thread-local CLI outcome slot, (3) text/stderr regex fallback
+        extracted_code: Optional[str] = None
+        extracted_blocked = False
+
+        if isinstance(data_obj, dict):
+            if data_obj.get("error_code"):
+                extracted_code = str(data_obj["error_code"])
+            if data_obj.get("blocked"):
+                extracted_blocked = True
+
+        if isinstance(outcome, dict):
+            if not extracted_code and outcome.get("error_code"):
+                extracted_code = str(outcome["error_code"])
+            if outcome.get("blocked"):
+                extracted_blocked = True
+
+        if not extracted_code and stdout_text:
+            m_out = _TEXT_ERROR_CODE_RE.search(stdout_text)
+            if m_out:
+                extracted_code = m_out.group(1)
+                if m_out.group(0).startswith("[BLOCKED]"):
+                    extracted_blocked = True
+
+        if not extracted_code and stderr_text:
+            m_err = _STDERR_ERROR_CODE_RE.search(stderr_text)
+            if m_err:
+                extracted_code = m_err.group(1)
+                if extracted_code in _HARD_ABORT_ERROR_CODES:
+                    extracted_blocked = True
+
+        if not extracted_code and not step_ok and isinstance(attempt_entry.get("output"), str):
+            if "hierarchy_timeout" in attempt_entry["output"]:
+                extracted_code = "hierarchy_timeout"
+
+        if not step_ok:
+            if extracted_code:
+                attempt_entry["error_code"] = extracted_code
+            if extracted_blocked:
+                attempt_entry["blocked"] = True
+            if error_msg and error_msg.startswith("Exited with code"):
+                if isinstance(data_obj, dict) and (data_obj.get("error") or data_obj.get("message")):
+                    detail = data_obj.get("error") or data_obj.get("message")
+                    error_msg = f"[{extracted_code}] {detail}" if extracted_code else str(detail)
+                elif stdout_text and extracted_code:
+                    first_ln = stdout_text.splitlines()[0].strip()
+                    if first_ln:
+                        error_msg = first_ln
 
         if error_msg:
             attempt_entry["error"] = error_msg
-        elif err_buf.getvalue().strip():
-            attempt_entry["stderr"] = err_buf.getvalue().strip()
+        elif stderr_text:
+            attempt_entry["stderr"] = stderr_text
         return attempt_entry
 
     for idx, (tokens, fallbacks) in enumerate(normalized_steps, start=1):
@@ -506,10 +598,15 @@ def run_batch(
         for sp in _extract_step_snapshots(entry):
             _record_snapshot(sp)
 
-        if not entry["ok"] and fallbacks:
+        hard_abort = (not entry["ok"]) and (entry.get("error_code") in _HARD_ABORT_ERROR_CODES)
+
+        if not entry["ok"] and fallbacks and not hard_abort:
             primary_error = entry.get("error")
             last_entry = entry
+            fb_succeeded = False
+            tried_count = 0
             for fb_idx, fb_tokens in enumerate(fallbacks):
+                tried_count = fb_idx + 1
                 fb_entry = _exec_single_argv(idx, fb_tokens)
                 for sp in _extract_step_snapshots(fb_entry):
                     _record_snapshot(sp)
@@ -522,10 +619,14 @@ def run_batch(
                         fb_entry["primary_error"] = primary_error
                     fb_entry["elapsed_ms"] = round((time.perf_counter() - t_step) * 1000, 1)
                     entry = fb_entry
+                    fb_succeeded = True
                     break
-            else:
+                if fb_entry.get("error_code") in _HARD_ABORT_ERROR_CODES:
+                    hard_abort = True
+                    break
+            if not fb_succeeded:
                 last_entry["cmd"] = list(tokens)
-                last_entry["fallbacks_tried"] = len(fallbacks)
+                last_entry["fallbacks_tried"] = tried_count
                 if primary_error and not last_entry.get("error"):
                     last_entry["error"] = primary_error
                 last_entry["elapsed_ms"] = round((time.perf_counter() - t_step) * 1000, 1)
@@ -545,6 +646,11 @@ def run_batch(
             passed += 1
         else:
             overall_ok = False
+            if hard_abort:
+                aborted_speculative_tail = True
+                aborted_at_step = idx
+                skipped_tail_count = len(normalized_steps) - idx
+                break
             if not continue_on_error:
                 break
 
@@ -584,6 +690,19 @@ def run_batch(
             skipped_steps = len(normalized_steps) - idx
             break
 
+    evidence_receipt: Optional[dict[str, Any]] = None
+    if verify_pkg and not aborted_speculative_tail and resolved_serial:
+        from .actions import perform_verify
+
+        evidence_receipt = perform_verify(
+            resolved_serial,
+            verify_pkg,
+            session=session,
+            display_id=eff_display,
+        )
+        if not evidence_receipt.get("ok"):
+            overall_ok = False
+
     payload: dict[str, Any] = {
         "ok": overall_ok,
         "serial": resolved_serial,
@@ -593,6 +712,12 @@ def run_batch(
         "snapshots": snapshots,
         "results": results,
     }
+    if aborted_speculative_tail:
+        payload["aborted_speculative_tail"] = True
+        payload["aborted_at_step"] = aborted_at_step
+        payload["skipped_tail_count"] = skipped_tail_count
+    if evidence_receipt is not None:
+        payload["evidence_receipt"] = evidence_receipt
     if stopped_on_opaque:
         payload["stopped_on_opaque"] = True
         payload["stopped_reason"] = stopped_reason

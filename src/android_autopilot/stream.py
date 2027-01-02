@@ -24,6 +24,7 @@ from PIL import Image
 
 from .device import find_adb, get_cached_window_size, run_adb
 from .device_lock import device_clipboard_lock
+from .entrypoint import normalize_session_name
 from .visual_ops import TemporalAnalyzer, analyze_video_file, frame_fingerprint
 
 _JPEG_SOI = b"\xff\xd8"
@@ -176,6 +177,17 @@ class FrameData:
     def get_fingerprint(self) -> bytes:
         if self.fingerprint_48 is None:
             self.fingerprint_48 = frame_fingerprint(self.to_pil())
+        return self.fingerprint_48
+
+    def get_fingerprint_48(self) -> Optional[bytes]:
+        if self.fingerprint_48 is not None:
+            return self.fingerprint_48
+        if not self.jpeg_bytes:
+            return None
+        try:
+            self.fingerprint_48 = frame_fingerprint(self.to_pil())
+        except Exception:
+            return None
         return self.fingerprint_48
 
 
@@ -1484,6 +1496,38 @@ class StreamManager:
         worker.stop()
         return {"ok": True, "serial": serial, "stopped": True}
 
+    def get_visual_health(
+        self,
+        serial: str,
+        session: Optional[str] = None,
+        display_id: int = 0,
+    ) -> Optional[dict[str, Any]]:
+        """Return live or most recently stopped recording's TemporalAnalyzer visual health summary."""
+        raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+        norm_session = normalize_session_name(raw_session)
+        eff_display = int(display_id or 0)
+
+        with self._lock:
+            rec = self._sessions.get(serial)
+            if rec is not None and rec.analyzer is not None:
+                summary = rec.analyzer.summary()
+                return {
+                    "active": True,
+                    "path": str(rec.path),
+                    **summary,
+                }
+            entry = self._last_analysis.get((serial, norm_session, eff_display))
+            if entry is None and session is None and eff_display == 0 and norm_session:
+                entry = self._last_analysis.get((serial, "", 0))
+            if entry is not None:
+                return {
+                    "active": False,
+                    "stopped_at": entry["stopped_at"],
+                    "path": entry["path"],
+                    **entry["summary"],
+                }
+        return None
+
     def stop_all(self) -> None:
         with self._lock:
             workers = list(self._workers.values())
@@ -1560,6 +1604,7 @@ class RecordSession:
     session: Optional[str] = None
     written_frames: list[dict[str, Any]] = field(default_factory=list)
     action_events: list[dict[str, Any]] = field(default_factory=list)
+    display_id: int = 0
 
 
 _ActiveRecording = RecordSession
@@ -1615,6 +1660,7 @@ class RecordManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, RecordSession] = {}
+        self._last_analysis: dict[tuple[str, str, int], dict[str, Any]] = {}
 
     def _save_state_file(self, serial: str, payload: dict[str, Any], session: Optional[str] = None) -> None:
         try:
@@ -1986,6 +2032,16 @@ class RecordManager:
                     payload["dropped_frames"] = rec.sink.dropped_frames
             if analysis is not None:
                 payload["analysis"] = analysis
+                norm_session = normalize_session_name(
+                    rec.session if rec.session is not None else os.environ.get("AAP_SESSION", "")
+                )
+                rec_display = int(getattr(rec, "display_id", 0) or 0)
+                with self._lock:
+                    self._last_analysis[(serial, norm_session, rec_display)] = {
+                        "stopped_at": time.time(),
+                        "path": str(rec.path),
+                        "summary": dict(analysis),
+                    }
             if analysis_error is not None:
                 payload["analysis_error"] = analysis_error
 
@@ -2125,6 +2181,15 @@ class RecordManager:
         }
         if analysis is not None:
             payload["analysis"] = analysis
+            norm_session = normalize_session_name(
+                eff_session if eff_session is not None else os.environ.get("AAP_SESSION", "")
+            )
+            with self._lock:
+                self._last_analysis[(serial, norm_session, 0)] = {
+                    "stopped_at": time.time(),
+                    "path": str(path),
+                    "summary": dict(analysis),
+                }
         if analysis_error is not None:
             payload["analysis_error"] = analysis_error
 
@@ -2218,6 +2283,38 @@ class RecordManager:
                 "session": info,
             }
         return {"ok": True, "count": len(recordings), "recordings": recordings}
+
+    def get_visual_health(
+        self,
+        serial: str,
+        session: Optional[str] = None,
+        display_id: int = 0,
+    ) -> Optional[dict[str, Any]]:
+        """Return live or most recently stopped recording's TemporalAnalyzer visual health summary."""
+        raw_session = session if session is not None else os.environ.get("AAP_SESSION", "")
+        norm_session = normalize_session_name(raw_session)
+        eff_display = int(display_id or 0)
+
+        with self._lock:
+            rec = self._sessions.get(serial)
+            if rec is not None and rec.analyzer is not None:
+                summary = rec.analyzer.summary()
+                return {
+                    "active": True,
+                    "path": str(rec.path),
+                    **summary,
+                }
+            entry = self._last_analysis.get((serial, norm_session, eff_display))
+            if entry is None and session is None and eff_display == 0 and norm_session:
+                entry = self._last_analysis.get((serial, "", 0))
+            if entry is not None:
+                return {
+                    "active": False,
+                    "stopped_at": entry["stopped_at"],
+                    "path": entry["path"],
+                    **entry["summary"],
+                }
+        return None
 
     def stop_all(self) -> None:
         with self._lock:
